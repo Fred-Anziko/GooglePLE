@@ -182,7 +182,7 @@ def _build_model(model_override: Optional[str] = None) -> LiteLlm:
         model=model_name,
         api_base=api_base,
         api_key=api_key,
-        timeout=int(os.environ.get("GEM_DEV_ADK_TIMEOUT", "1800")),
+        timeout=int(os.environ.get("GEM_DEV_ADK_TIMEOUT", "36000")),
         num_retries=2,
     )
 
