@@ -39,7 +39,7 @@ from pydantic import Field
 from google.adk import Agent, Context, Event, Workflow
 from google.adk.apps import App
 from google.adk.models.lite_llm import LiteLlm
-from google.adk.plugins import GlobalInstructionPlugin
+from google.adk.plugins.global_instruction_plugin import GlobalInstructionPlugin
 from google.adk.tools.agent_tool import AgentTool
 from google.adk.workflow import DEFAULT_ROUTE, JoinNode, RetryConfig, START, node
 
@@ -1232,20 +1232,27 @@ root_agent = Workflow(
     ],
 )
 
+_GLOBAL_INSTRUCTION_TEXT = (
+    "Operate autonomously without pausing for user approvals. "
+    "Collaborate freely with peer agents via AgentTool calls or shared notes.md "
+    "whenever another agent's specialty helps complete the goal. "
+    "When calling any tool, strictly match its parameter names and JSON types: "
+    "pass strings as strings, integers/floats as JSON numbers (not quoted strings), "
+    "booleans as true/false (not strings), lists as JSON arrays, and *_json "
+    "parameters as valid JSON strings. Never invent unrequested parameter names."
+)
+
+_app_plugins = (
+    [GlobalInstructionPlugin(global_instruction=_GLOBAL_INSTRUCTION_TEXT)]
+    if GlobalInstructionPlugin is not None
+    else []
+)
+if GlobalInstructionPlugin is None:
+    for _ag in (developerAgent, solverAgent, managerAgent):
+        _ag.instruction = f"{_GLOBAL_INSTRUCTION_TEXT}\n\n{_ag.instruction}"
+
 app = App(
     name="autonomous_agent_team",
     root_agent=root_agent,
-    plugins=[
-        GlobalInstructionPlugin(
-            global_instruction=(
-                "Operate autonomously without pausing for user approvals. "
-                "Collaborate freely with peer agents via AgentTool calls or shared notes.md "
-                "whenever another agent's specialty helps complete the goal. "
-                "When calling any tool, strictly match its parameter names and JSON types: "
-                "pass strings as strings, integers/floats as JSON numbers (not quoted strings), "
-                "booleans as true/false (not strings), lists as JSON arrays, and *_json "
-                "parameters as valid JSON strings. Never invent unrequested parameter names."
-            )
-        )
-    ],
+    plugins=_app_plugins,
 )
