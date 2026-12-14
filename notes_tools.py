@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import tempfile
 import threading
 from typing import Any, Callable, Dict, List, Optional
 
@@ -56,9 +57,26 @@ def set_notes_base_path(new_base_path: str) -> str:
     """Update the base directory for storing per-agent Markdown notes at runtime."""
     global _BASE_PATH, _NOTES_DIR
     with _LOCK:
+        remote = False
+        try:
+            import taskbridge_adapter
+            remote = taskbridge_adapter.get_active_session()[0] is not None
+        except Exception:
+            remote = False
+
+        if remote:
+            _BASE_PATH = Path(new_base_path)
+            _NOTES_DIR = (Path(tempfile.gettempdir()) / "ple_notes").resolve()
+            _NOTES_DIR.mkdir(parents=True, exist_ok=True)
+            return f"Notes base directory set to {_NOTES_DIR} (remote workspace={new_base_path})"
+
         _BASE_PATH = Path(new_base_path).resolve()
         _NOTES_DIR = (_BASE_PATH / "notes").resolve()
-        _NOTES_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            _NOTES_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            _NOTES_DIR = (Path(tempfile.gettempdir()) / "ple_notes").resolve()
+            _NOTES_DIR.mkdir(parents=True, exist_ok=True)
         return f"Notes base directory set to {_NOTES_DIR}"
 
 
