@@ -231,9 +231,17 @@ uv run python eval/run.py --artifacts ../GooglePLE
 ## Step 6: Prepare Writeup & Submit (GitHub + Kaggle)
 
 ### Stage 1 & Stage 2 Rules Summary
-* **Stage 1 Writeup (100 pts, Top 100 advance):** `<= 2,000` words covering Insight & Failure Analysis (25), Engineering Reasoning (25), Cross-Model Generalizability across `>= 2` models (15), Efficiency & Scaling (20), and Clarity & 3 Figures (15).
+* **Timeline:** Final Submission Deadline **Jan 5, 2027 (11:59 PM UTC / Jan 6, 2027 2:59 AM GMT+3)**; Stage 1 judging complete **Jan 19, 2027** (Top 100 advance); Stage 2 results & winners **Jan 26, 2027**.
+* **Stage 1 Writeup (100 pts, Top 100 advance):** `<= 2,000` words, a **Media Gallery cover image**, and **3 required figures** covering Insight & Failure Analysis (25), Engineering Reasoning (25), Cross-Model Generalizability across `>= 2` models (15), Efficiency & Scaling (20), and Clarity & Visuals (15). You can un-submit, edit, and re-submit until the deadline; un-submitted drafts are not judged.
 * **Stage 2 Hidden Set (56 tasks x 3 runs = 168 runs):** Runs in isolated containers (`debian:bookworm`, 2 CPUs, 4 GB RAM, read-only `/opt/harness`, 6h/task limit) with Google's sponsored proxy (custom `.env` keys and web search blocked). Mean score `>= 0.138` qualifies for the performance-cost Pareto frontier; top 3 frontier systems ranked by mean score win prizes.
 * **Target `model_api` in `submission.yaml`:** Currently `google-cloud/gemini-3.8-flash` (other sponsored IDs: `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-argon`, `gemini-3.1-pro-preview`, `gemma-4-26b`, `claude-opus-5-5`, `gpt-oss-120b`, `glm-5.2`, `llama-4-maverick`).
+
+### Collecting Benchmark Data for `WRITEUP.md` & `figures/`
+
+1. **Extract dev scores, costs, and failures:** After `uv run python eval/run.py ../GooglePLE` completes, read `../GooglePLE/artifacts/results.json` (plus per-task verifier logs and `.agent_state/agent_telemetry.jsonl`) for your mean dev score, per-task `0.0`–`1.0` rewards, token/cost totals, failure categories, and Engineering Reasoning walkthrough.
+2. **Run a 2+ model comparison (Criterion 3):** Run `eval/run.py` once with local `llama-server` (`gemma-4`) and once with Google AI Studio (`gemini-3.5-flash-lite` or `gemma-4-26b-a4b-it`), copying each `artifacts/results.json` to a separate backup (outside `GooglePLE/`) before the next run overwrites `artifacts/`.
+3. **Run scaling/ablation checks (Criteria 1 & 4):** Compare `GEM_DEV_PARALLEL_CANDIDATES=1` vs `3` (or `PLE_MAX_COLLAB_ROUNDS=1, 3, 6`) to plot dev score vs. compute budget.
+4. **Update figures & writeup:** Feed your measured numbers into `figures/generate_figures.py` (`python figures/generate_figures.py`) and replace all bracketed placeholders in `WRITEUP.md`.
 
 ### Submission Steps
 1. Generate your 3 figures (`python figures/generate_figures.py` inside `GooglePLE/`) and replace the bracketed placeholders in `WRITEUP.md` with your actual dev scores, cross-model comparison table, and local model/judge setup.
@@ -247,7 +255,20 @@ uv run python eval/run.py --artifacts ../GooglePLE
    git -C ../GooglePLE rev-parse HEAD
    ```
    *(If your repo is private during the competition, install the `ple-submission` GitHub App and make the repo public at competition close.)*
-4. On Kaggle (`https://www.kaggle.com/competitions/physical-engineerings-last-exam`), open **Writeups -> New Writeup**, attach your GitHub repository URL under **Project Links**, paste the 40-character `git rev-parse HEAD` SHA at the top, and click **Submit**. *(Direct submission on `ple-bench.com` is closed.)*
+4. On Kaggle (`https://www.kaggle.com/competitions/physical-engineerings-last-exam`), open **Writeups -> New Writeup**, upload a **Media Gallery cover image** plus your 3 figures, attach your GitHub repository URL under **Project Links**, paste the 40-character `git rev-parse HEAD` SHA at the top, document your local model and `JUDGE_MODEL` (if custom), and click **Submit**. *(Un-submitted drafts are not judged; direct submission on `ple-bench.com` is closed.)*
+
+### Citation
+```bibtex
+@misc{han2026ple,
+  title         = {{PLE}: Physical-Engineering's Last Exam},
+  author        = {Rujun Han and Yufan Zhuang and Arijit Ray and Han Yu and Zhongying CuiZhu and George Lee and Yifei Ming and Binz Roy and Varun Sakalkar and Vishy Tirumalashetty and Burak Gokturk and Tomas Pfister and Chen-Yu Lee},
+  year          = {2026},
+  eprint        = {2610.30537},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AI},
+  url           = {https://arxiv.org/abs/2610.30537}
+}
+```
 
 ---
 
