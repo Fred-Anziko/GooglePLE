@@ -85,7 +85,7 @@ export GEM_DEV_PARALLEL_CANDIDATES=1
 
 ### Option B — Local `llama-server` (`127.0.0.1:8080`)
 
-Start `llama-server` in a separate terminal:
+Start `llama-server` in a separate terminal *(if `dyld` reports `@rpath/libllama-server-impl.dylib` not found after moving `llama.cpp`, run `install_name_tool -add_rpath "$(pwd)/llama.cpp/build/bin" ./llama.cpp/build/bin/llama-server` once)*:
 
 ```bash
 ./llama.cpp/build/bin/llama-server \
@@ -159,9 +159,17 @@ docker info
 ```
 
 #### macOS 12 (Intel)
-Do **not** run `brew install colima` or `brew install docker` on macOS 12—Homebrew has no prebuilt bottles for macOS 12 and compiles Go/QEMU from source, which can fill disk space. Instead:
-* Install a prebuilt **Docker Desktop `.dmg`** release compatible with macOS 12 Monterey (Intel) after confirming `>= 15 GB` free disk (`df -h /`), **or**
-* Run Steps 5–6 on an **Ubuntu/Debian Linux VM** with Docker and `>= 20 GB` free disk, then commit and push `artifacts/` from the VM.
+Do **not** run `brew install colima` or `brew install docker` on macOS 12—Homebrew has no prebuilt bottles for macOS 12 and compiles Go/QEMU from source, which can fill disk space. Instead, install **Docker Desktop 4.24.0 (Intel)** (last major series supporting macOS 12 Monterey) or run Steps 5–6 on a Linux VM with `>= 20 GB` free disk:
+```bash
+curl -L -o ~/Downloads/Docker-4.24.0.dmg https://desktop.docker.com/mac/main/amd64/122432/Docker.dmg
+hdiutil attach ~/Downloads/Docker-4.24.0.dmg
+rm -rf /Applications/Docker.app
+cp -R "/Volumes/Docker/Docker.app" /Applications/
+hdiutil detach "/Volumes/Docker"
+rm -f ~/Downloads/Docker-4.24.0.dmg
+open -a Docker
+```
+*(Disable "Automatically check for updates" in Docker Desktop Settings so it stays on the macOS 12-compatible version.)*
 
 ### Clean Local Disk (If Needed)
 ```bash
@@ -204,7 +212,7 @@ Ensure `GooglePLE` changes are committed first (`kit check` builds from your git
 git -C ../GooglePLE add -A
 git -C ../GooglePLE commit -m "Prepare GooglePLE harness"
 
-export MODEL_PROXY_URL="http://127.0.0.1:8080/v1"
+export MODEL_PROXY_URL="http://host.docker.internal:8080/v1"
 export MODEL_PROXY_KEY="local"
 
 uv run python -m kit check ../GooglePLE
@@ -256,6 +264,7 @@ cat .agent_state/evolution_state.json
 
 | Symptom | Likely Cause | Fix |
 | :--- | :--- | :--- |
+| `dyld: Library not loaded: @rpath/libllama-server-impl.dylib` | `llama.cpp` was moved after building. | Run `install_name_tool -add_rpath "$(pwd)/llama.cpp/build/bin" ./llama.cpp/build/bin/llama-server`. |
 | `No module named 'mcp'` / `acompletion_with_mcp` | `litellm` missing `mcp` dependency. | `.venv/bin/pip install --upgrade mcp litellm` (included in `requirements.txt`). |
 | `404 models/... is not found` (AI Studio) | Model name not enabled on that key. | Query `/v1beta/models?key=$GEMINI_API_KEY` and set `GEM_DEV_ADK_MODEL="openai/<id>"`. |
 | `429 RESOURCE_EXHAUSTED` (5 RPM Free Tier) | 6 concurrent workers exceed Free Tier RPM. | Export `GEM_DEV_PARALLEL_CANDIDATES=1` and use `openai/gemini-3.5-flash-lite`. |
