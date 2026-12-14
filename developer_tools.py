@@ -4,6 +4,7 @@ import regex as re
 import uuid
 import json
 import os
+import tempfile
 import sys
 import logging
 import shlex
@@ -105,15 +106,20 @@ def _resolve_initial_base_path() -> str:
     return str(Path.cwd().resolve())
 
 
-def ensure_base_path_exists(base_path: str) -> None:
+def ensure_base_path_exists(base_path: str) -> bool:
     """
     Ensure the base directory exists.
 
     Args:
         base_path (str): The path to the base directory to ensure existence.
     """
-    os.makedirs(Path(base_path), exist_ok=True)
-    logger.info(f"Base path ensured: {base_path}")
+    try:
+        os.makedirs(Path(base_path), exist_ok=True)
+        logger.info(f"Base path ensured: {base_path}")
+        return True
+    except OSError as exc:
+        logger.warning(f"Base path not writable ({base_path}): {exc}")
+        return False
 
 
 def get_absolute_path(base_path: str, file_path: str) -> str:
@@ -454,10 +460,25 @@ DEFAULT_WORKSPACE = base_path_str
 config_dir_str = str(Path(base_path_str) / "configs")
 system_config_path_str = str(Path(config_dir_str) / "system_config.json")
 
-ensure_base_path_exists(base_path_str)
-os.makedirs(config_dir_str, exist_ok=True)
+try:
+    if not ensure_base_path_exists(base_path_str):
+        raise PermissionError(f"Base path not writable: {base_path_str}")
+    os.makedirs(config_dir_str, exist_ok=True)
+except OSError as exc:
+    logger.warning(
+        "Config directory not writable at import (%s); using temp fallback: %s",
+        config_dir_str,
+        exc,
+    )
+    config_dir_str = str(Path(tempfile.gettempdir()) / "agi_configs")
+    os.makedirs(config_dir_str, exist_ok=True)
+    system_config_path_str = str(Path(config_dir_str) / "system_config.json")
 
-system_config_json_str = load_config(system_config_path_str)
+system_config_json_str = (
+    load_config(system_config_path_str)
+    if Path(system_config_path_str).exists()
+    else ""
+)
 system_config = json.loads(system_config_json_str) if system_config_json_str else {}
 
 
@@ -474,9 +495,23 @@ def set_base_path(new_base_path: str) -> str:
     config_dir_str = str(Path(base_path_str) / "configs")
     system_config_path_str = str(Path(config_dir_str) / "system_config.json")
     if not _remote_active():
-        ensure_base_path_exists(resolved)
-        os.makedirs(config_dir_str, exist_ok=True)
-        reloaded = load_config(system_config_path_str)
+        try:
+            ensure_base_path_exists(resolved)
+            os.makedirs(config_dir_str, exist_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "Config directory not writable in set_base_path (%s); using temp fallback: %s",
+                config_dir_str,
+                exc,
+            )
+            config_dir_str = str(Path(tempfile.gettempdir()) / "agi_configs")
+            os.makedirs(config_dir_str, exist_ok=True)
+            system_config_path_str = str(Path(config_dir_str) / "system_config.json")
+        reloaded = (
+            load_config(system_config_path_str)
+            if Path(system_config_path_str).exists()
+            else ""
+        )
         system_config = json.loads(reloaded) if reloaded else {}
     else:
         system_config = {}
