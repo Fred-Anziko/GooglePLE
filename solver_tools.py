@@ -170,6 +170,33 @@ def run_engineering_python(
         script_path.unlink(missing_ok=True)
 
 
+def _extract_pypdf_annotations(page_obj: Any) -> List[Dict[str, Any]]:
+    """Extract PDF annotations/markups (comments, callouts, stamps) from a pypdf page."""
+    annots_out: List[Dict[str, Any]] = []
+    try:
+        raw_annots = page_obj.get("/Annots") or []
+        for ref in raw_annots[:50]:
+            obj = ref.get_object() if hasattr(ref, "get_object") else ref
+            if not isinstance(obj, dict):
+                continue
+            subtype = str(obj.get("/Subtype", "")).lstrip("/")
+            contents = str(obj.get("/Contents", "") or "").strip()
+            author = str(obj.get("/T", "") or "").strip()
+            subject = str(obj.get("/Subj", "") or "").strip()
+            rect = obj.get("/Rect")
+            if contents or subject or subtype not in ("", "Link"):
+                annots_out.append({
+                    "subtype": subtype,
+                    "author": author,
+                    "subject": subject,
+                    "contents": contents[:1000],
+                    "rect": [round(float(x), 2) for x in rect] if rect else None,
+                })
+    except Exception:
+        pass
+    return annots_out
+
+
 def inspect_pdf_drawing(
     file_path: Annotated[str, Field(min_length=1, description="Relative path to the PDF inside the workspace.")],
     start_page: Annotated[int, Field(ge=1)] = 1,
@@ -177,8 +204,8 @@ def inspect_pdf_drawing(
     search_query: str = "",
 ) -> str:
     """
-    Extract text and tables from an engineering PDF (drawings, spec packages,
-    geotechnical reports) using `pdfplumber` or `pypdf`.
+    Extract text, tables, annotations/EOR markups, and vector geometry counts
+    from an engineering PDF (drawings, spec packages, geotechnical reports).
     """
     try:
         abs_path = Path(dev_tools.get_absolute_path(dev_tools.base_path_str, file_path))
@@ -192,6 +219,20 @@ def inspect_pdf_drawing(
     cap = max(1, min(int(max_pages), 25))
     needle = search_query.strip().lower()
 
+    # Optional pypdf reader for annotations + AcroForm fields alongside pdfplumber
+    pypdf_reader = None
+    form_fields: Dict[str, Any] = {}
+    try:
+        from pypdf import PdfReader  # type: ignore
+
+        pypdf_reader = PdfReader(str(abs_path))
+        raw_fields = pypdf_reader.get_fields() or {}
+        for k, v in list(raw_fields.items())[:40]:
+            if isinstance(v, dict) and v.get("/V") is not None:
+                form_fields[str(k)] = str(v.get("/V"))[:200]
+    except Exception:
+        pypdf_reader = None
+
     try:
         import pdfplumber  # type: ignore
 
@@ -201,20 +242,52 @@ def inspect_pdf_drawing(
             for idx in range(start_idx, min(total_pages, start_idx + cap)):
                 page = pdf.pages[idx]
                 text = (page.extract_text() or "").strip()
-                if needle and needle not in text.lower():
+                annots = (
+                    _extract_pypdf_annotations(pypdf_reader.pages[idx])
+                    if pypdf_reader is not None and idx < len(pypdf_reader.pages)
+                    else []
+                )
+                if not annots and getattr(page, "annots", None):
+                    for a in (page.annots or [])[:50]:
+                        data = a.get("data", {}) if isinstance(a, dict) else {}
+                        contents = str(a.get("contents") or data.get("Contents") or "").strip()
+                        if contents or a.get("title"):
+                            annots.append({
+                                "subtype": str(data.get("Subtype", "")).lstrip("/"),
+                                "author": str(a.get("title") or data.get("T") or ""),
+                                "contents": contents[:1000],
+                            })
+
+                annot_blob = " ".join(
+                    f"{a.get('author', '')} {a.get('subject', '')} {a.get('contents', '')}"
+                    for a in annots
+                ).lower()
+                if needle and needle not in text.lower() and needle not in annot_blob:
                     continue
+
                 tables = page.extract_tables() or []
+                vector_summary = {
+                    "width_pt": round(float(getattr(page, "width", 0) or 0), 1),
+                    "height_pt": round(float(getattr(page, "height", 0) or 0), 1),
+                    "lines": len(getattr(page, "lines", None) or []),
+                    "rects": len(getattr(page, "rects", None) or []),
+                    "curves": len(getattr(page, "curves", None) or []),
+                    "images": len(getattr(page, "images", None) or []),
+                }
                 pages_out.append({
                     "page": idx + 1,
                     "text": text[:4000],
                     "table_count": len(tables),
                     "tables_preview": tables[:3],
+                    "annotations": annots[:25],
+                    "vector_geometry": vector_summary,
                 })
         return _ok(
             f"Inspected PDF '{file_path}'.",
             file_path=str(abs_path),
             total_pages=total_pages,
             returned_pages=len(pages_out),
+            form_fields=form_fields,
             pages=pages_out,
         )
     except ImportError:
@@ -222,28 +295,169 @@ def inspect_pdf_drawing(
     except Exception as exc:
         return _err(f"pdfplumber failed on '{file_path}': {exc}")
 
-    try:
-        from pypdf import PdfReader  # type: ignore
-
-        reader = PdfReader(str(abs_path))
-        total_pages = len(reader.pages)
+    if pypdf_reader is not None:
+        total_pages = len(pypdf_reader.pages)
         pages_out = []
         for idx in range(start_idx, min(total_pages, start_idx + cap)):
-            text = (reader.pages[idx].extract_text() or "").strip()
-            if needle and needle not in text.lower():
+            page_obj = pypdf_reader.pages[idx]
+            text = (page_obj.extract_text() or "").strip()
+            annots = _extract_pypdf_annotations(page_obj)
+            annot_blob = " ".join(
+                f"{a.get('author', '')} {a.get('subject', '')} {a.get('contents', '')}"
+                for a in annots
+            ).lower()
+            if needle and needle not in text.lower() and needle not in annot_blob:
                 continue
-            pages_out.append({"page": idx + 1, "text": text[:4000]})
+            pages_out.append({
+                "page": idx + 1,
+                "text": text[:4000],
+                "annotations": annots[:25],
+            })
         return _ok(
             f"Inspected PDF '{file_path}' via pypdf.",
             file_path=str(abs_path),
             total_pages=total_pages,
             returned_pages=len(pages_out),
+            form_fields=form_fields,
             pages=pages_out,
         )
+    return _err("Install `pdfplumber` or `pypdf` to inspect PDF drawings.")
+
+
+def inspect_docx_document(
+    file_path: Annotated[str, Field(min_length=1, description="Relative path to the .docx file inside the workspace.")],
+    max_paragraphs: Annotated[int, Field(ge=1, le=500)] = 150,
+    max_tables: Annotated[int, Field(ge=1, le=50)] = 20,
+    search_query: str = "",
+) -> str:
+    """
+    Extract headings, paragraphs, tables, and review comments from a `.docx`
+    engineering specification, memo, or bid-package document.
+    Uses `python-docx` when available, with a built-in XML fallback.
+    """
+    try:
+        abs_path = Path(dev_tools.get_absolute_path(dev_tools.base_path_str, file_path))
+    except ValueError as exc:
+        return _err(str(exc))
+
+    if not abs_path.is_file():
+        return _err(f"DOCX file not found: {file_path}")
+
+    needle = search_query.strip().lower()
+    paragraphs_out: List[Dict[str, str]] = []
+    tables_out: List[List[List[str]]] = []
+    comments_out: List[Dict[str, str]] = []
+
+    # Extract review comments directly from word/comments.xml (works regardless of python-docx)
+    try:
+        import zipfile
+        import xml.etree.ElementTree as ET
+
+        w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        with zipfile.ZipFile(str(abs_path), "r") as zf:
+            if "word/comments.xml" in zf.namelist():
+                root = ET.fromstring(zf.read("word/comments.xml"))
+                for c in root.findall(f".//{w_ns}comment")[:50]:
+                    txt = "".join(t.text or "" for t in c.findall(f".//{w_ns}t")).strip()
+                    if txt and (not needle or needle in txt.lower()):
+                        comments_out.append({
+                            "id": str(c.attrib.get(f"{w_ns}id", "")),
+                            "author": str(c.attrib.get(f"{w_ns}author", "")),
+                            "date": str(c.attrib.get(f"{w_ns}date", "")),
+                            "text": txt[:1000],
+                        })
+    except Exception:
+        pass
+
+    try:
+        from docx import Document  # type: ignore
+
+        doc = Document(str(abs_path))
+        for p in doc.paragraphs:
+            txt = (p.text or "").strip()
+            if not txt:
+                continue
+            if needle and needle not in txt.lower():
+                continue
+            style_name = str(getattr(p.style, "name", "") or "Normal")
+            paragraphs_out.append({"style": style_name, "text": txt[:1500]})
+            if len(paragraphs_out) >= max_paragraphs:
+                break
+
+        for tbl in doc.tables[:max_tables]:
+            rows_data: List[List[str]] = []
+            for row in tbl.rows[:100]:
+                cells = [c.text.strip().replace("\n", " ")[:300] for c in row.cells]
+                if needle and not any(needle in cell.lower() for cell in cells):
+                    continue
+                rows_data.append(cells)
+            if rows_data:
+                tables_out.append(rows_data)
+
+        return _ok(
+            f"Inspected DOCX '{file_path}'.",
+            file_path=str(abs_path),
+            paragraph_count=len(paragraphs_out),
+            table_count=len(tables_out),
+            comment_count=len(comments_out),
+            paragraphs=paragraphs_out,
+            tables=tables_out,
+            comments=comments_out,
+        )
     except ImportError:
-        return _err("Install `pdfplumber` or `pypdf` to inspect PDF drawings.")
+        pass
     except Exception as exc:
-        return _err(f"Failed to read PDF '{file_path}': {exc}")
+        return _err(f"python-docx failed on '{file_path}': {exc}")
+
+    # Built-in XML fallback if python-docx is not installed
+    try:
+        import zipfile
+        import xml.etree.ElementTree as ET
+
+        w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        with zipfile.ZipFile(str(abs_path), "r") as zf:
+            if "word/document.xml" not in zf.namelist():
+                return _err(f"Invalid DOCX archive (missing word/document.xml): {file_path}")
+            root = ET.fromstring(zf.read("word/document.xml"))
+            for p in root.findall(f".//{w_ns}p"):
+                txt = "".join(t.text or "" for t in p.findall(f".//{w_ns}t")).strip()
+                if not txt:
+                    continue
+                if needle and needle not in txt.lower():
+                    continue
+                p_style = p.find(f".//{w_ns}pStyle")
+                style_name = str(p_style.attrib.get(f"{w_ns}val", "Normal")) if p_style is not None else "Normal"
+                paragraphs_out.append({"style": style_name, "text": txt[:1500]})
+                if len(paragraphs_out) >= max_paragraphs:
+                    break
+            for tbl in root.findall(f".//{w_ns}tbl")[:max_tables]:
+                rows_data = []
+                for tr in tbl.findall(f".//{w_ns}tr")[:100]:
+                    row_cells = []
+                    for tc in tr.findall(f".//{w_ns}tc"):
+                        cell_txt = " ".join(
+                            "".join(t.text or "" for t in cp.findall(f".//{w_ns}t")).strip()
+                            for cp in tc.findall(f".//{w_ns}p")
+                        ).strip()[:300]
+                        row_cells.append(cell_txt)
+                    if needle and not any(needle in cell.lower() for cell in row_cells):
+                        continue
+                    rows_data.append(row_cells)
+                if rows_data:
+                    tables_out.append(rows_data)
+
+        return _ok(
+            f"Inspected DOCX '{file_path}' via XML fallback.",
+            file_path=str(abs_path),
+            paragraph_count=len(paragraphs_out),
+            table_count=len(tables_out),
+            comment_count=len(comments_out),
+            paragraphs=paragraphs_out,
+            tables=tables_out,
+            comments=comments_out,
+        )
+    except Exception as exc:
+        return _err(f"Failed to read DOCX '{file_path}': {exc}")
 
 
 def inspect_spreadsheet(
