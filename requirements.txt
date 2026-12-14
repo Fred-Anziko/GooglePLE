@@ -1,0 +1,16 @@
+google-adk[extensions]>=2.0.0
+litellm
+websockets>=15.0.1
+requests
+regex
+GitPython
+psutil
+pint
+numpy
+scipy
+sympy
+pdfplumber
+pypdf
+openpyxl
+ezdxf
+ifcopenshell

@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+.env.*
+!.env.example
+.agent_state/
+ple_env/
+.venv/
+venv/
+runs/
+.plebench-*
+.DS_Store
