@@ -1011,10 +1011,552 @@ def delete_path(path: str, is_dir: bool = False) -> str:
         return json.dumps({"status": "error", "error_message": f"Failed to delete path: {str(e)}"})
 
 
-def start_background_command(command: str, cwd: str = "") -> str:
+def _resolve_shell(interpreter: str = "auto") -> dict:
+    """Resolve a portable shell/script interpreter without hard-coding OS assumptions."""
+    req = (interpreter or "auto").strip().lower()
+    is_win = os.name == "nt"
+
+    def _info(name: str, path: str) -> dict:
+        lower = name.lower()
+        if "pwsh" in lower or "powershell" in lower:
+            kind = "powershell"
+        elif lower in ("cmd", "cmd.exe"):
+            kind = "cmd"
+        elif lower in ("python", "python3"):
+            kind = "python"
+        else:
+            kind = "posix"
+        return {"name": name, "path": path, "kind": kind}
+
+    if req in ("python", "python3"):
+        return _info("python", sys.executable)
+
+    if req != "auto":
+        found = shutil.which(req)
+        if found:
+            return _info(req, found)
+        if req == "sh" and not is_win and Path("/bin/sh").exists():
+            return _info("sh", "/bin/sh")
+        raise RuntimeError(f"Requested shell interpreter '{interpreter}' was not found on PATH.")
+
+    if is_win:
+        for cand in ("pwsh", "powershell", "cmd.exe", "cmd"):
+            found = shutil.which(cand)
+            if found:
+                return _info(cand, found)
+        return _info("cmd.exe", os.environ.get("COMSPEC", "cmd.exe"))
+
+    for cand in ("bash", "zsh", "sh"):
+        found = shutil.which(cand)
+        if found:
+            return _info(cand, found)
+    if Path("/bin/sh").exists():
+        return _info("sh", "/bin/sh")
+    raise RuntimeError("No supported POSIX shell (bash, zsh, sh) found on this system.")
+
+
+def _build_command_argv(command: str, shell_info: dict) -> list[str]:
+    kind = shell_info["kind"]
+    path = shell_info["path"]
+    if kind == "powershell":
+        return [path, "-NoProfile", "-NonInteractive", "-Command", command]
+    if kind == "cmd":
+        return [path, "/d", "/s", "/c", command]
+    if kind == "python":
+        return [path, "-c", command]
+    return [path, "-c", command]
+
+
+def _build_shell_env(extra_env: dict | None = None) -> dict:
+    env = dict(os.environ)
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    env.setdefault("PIP_NO_INPUT", "1")
+    env.setdefault("GIT_PAGER", "cat")
+    env.setdefault("PAGER", "cat")
+    env.setdefault("CI", "1")
+    env.setdefault("TERM", "dumb")
+    env.setdefault("NO_COLOR", "1")
+    if os.name == "posix" and sys.platform.startswith("linux"):
+        env.setdefault("DEBIAN_FRONTEND", "noninteractive")
+    if extra_env and isinstance(extra_env, dict):
+        for k, v in extra_env.items():
+            if v is None:
+                env.pop(str(k), None)
+            else:
+                env[str(k)] = str(v)
+    return env
+
+
+def _shell_state_snapshot(abs_cwd: Path, shell_info: dict, env: dict) -> dict:
+    return {
+        "cwd": str(abs_cwd),
+        "os": sys.platform,
+        "shell": shell_info["path"],
+        "shell_kind": shell_info["kind"],
+        "virtual_env": env.get("VIRTUAL_ENV") or env.get("CONDA_PREFIX") or "",
+        "python": sys.executable,
+    }
+
+
+def _jobs_dir() -> Path:
+    d = Path(base_path_str) / ".agent_state" / "jobs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _job_meta_path(job_id: str) -> Path:
+    return _jobs_dir() / f"{job_id}.json"
+
+
+def _save_job_meta(meta: dict) -> None:
+    try:
+        _job_meta_path(meta["job_id"]).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _load_job_meta(job_id: str) -> dict | None:
+    p = _job_meta_path(job_id)
+    if not p.is_file():
+        return None
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "posix":
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+    try:
+        import psutil
+        return psutil.pid_exists(pid)
+    except Exception:
+        return False
+
+
+def _read_log_stream(path: Path, offset: int = 0, tail_chars: int = 4000, incremental: bool = False) -> dict:
+    """O(1) bounded log reader supporting tail mode and incremental byte-offset polling."""
+    if not path.is_file():
+        return {"text": "", "size_bytes": 0, "new_offset": offset, "truncated": False, "mtime": 0.0}
+    try:
+        st = path.stat()
+        size = st.st_size
+        mtime = st.st_mtime
+        max_bytes = max(tail_chars * 4, 16384)
+        if incremental:
+            start = max(0, min(offset, size))
+            with open(path, "rb") as fh:
+                fh.seek(start)
+                data = fh.read(max_bytes)
+                new_offset = start + len(data)
+                truncated = new_offset < size
+        else:
+            start = max(0, size - max_bytes)
+            with open(path, "rb") as fh:
+                fh.seek(start)
+                data = fh.read()
+                new_offset = size
+                truncated = start > 0
+        text = data.decode("utf-8", errors="replace")
+        if not incremental and len(text) > tail_chars:
+            text = text[-tail_chars:]
+            truncated = True
+        return {
+            "text": text,
+            "size_bytes": size,
+            "new_offset": new_offset,
+            "truncated": truncated,
+            "mtime": mtime,
+        }
+    except Exception as e:
+        return {"text": f"[log read error: {e}]", "size_bytes": 0, "new_offset": offset, "truncated": False, "mtime": 0.0}
+
+
+def _terminate_process_tree(proc: subprocess.Popen | None, pid: int | None = None) -> bool:
+    """Terminate a process and all its child processes cross-platform."""
+    import signal
+
+    target_pid = pid if pid is not None else (proc.pid if proc is not None else 0)
+    if not target_pid:
+        return False
+
+    if os.name == "posix":
+        try:
+            os.killpg(target_pid, signal.SIGTERM)
+        except Exception:
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        if proc is not None:
+            try:
+                proc.wait(timeout=5)
+                return True
+            except subprocess.TimeoutExpired:
+                pass
+        else:
+            time.sleep(0.5)
+        try:
+            os.killpg(target_pid, signal.SIGKILL)
+        except Exception:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        return True
+
+    # Windows
+    try:
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(target_pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        return True
+    except Exception:
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return False
+
+
+def _popen_kwargs(abs_cwd: Path, env: dict, stdout_fh, stderr_fh) -> dict:
+    kw: dict = {
+        "cwd": abs_cwd,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": stdout_fh,
+        "stderr": stderr_fh,
+        "text": True,
+    }
+    if os.name == "posix":
+        kw["start_new_session"] = True
+    elif os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+    return kw
+
+
+import threading as _threading
+
+_JOB_ALERTS: list[dict] = []
+_JOB_ALERT_LOCK = _threading.Lock()
+_JOB_ALERT_CALLBACKS: list = []
+_WATCHER_STARTED = False
+_WATCHER_LOCK = _threading.Lock()
+_DEFAULT_STALL_AFTER_S = float(os.environ.get("AGI_JOB_STALL_AFTER_S", "300"))
+_DEFAULT_WATCH_INTERVAL_S = float(os.environ.get("AGI_JOB_WATCH_INTERVAL", "2.0"))
+
+
+def register_job_alert_callback(callback) -> None:
+    """Register a callable(alert_dict) invoked whenever a background job emits an alert."""
+    with _JOB_ALERT_LOCK:
+        if callback not in _JOB_ALERT_CALLBACKS:
+            _JOB_ALERT_CALLBACKS.append(callback)
+
+
+def _emit_job_alert(alert: dict) -> None:
+    with _JOB_ALERT_LOCK:
+        _JOB_ALERTS.append(alert)
+        callbacks = list(_JOB_ALERT_CALLBACKS)
+    for cb in callbacks:
+        try:
+            cb(alert)
+        except Exception:
+            pass
+
+
+def _sample_process_activity(pid: int) -> dict:
+    """Sample combined CPU time, disk I/O bytes, and state across a PID and its children."""
+    info = {
+        "has_psutil": False,
+        "cpu_time_s": None,
+        "io_bytes": None,
+        "states": [],
+    }
+    if pid <= 0:
+        return info
+    try:
+        import psutil
+        root = psutil.Process(pid)
+        procs = [root]
+        try:
+            procs.extend(root.children(recursive=True))
+        except Exception:
+            pass
+        cpu_total = 0.0
+        io_total = 0
+        has_io = False
+        states = []
+        for p in procs:
+            try:
+                ct = p.cpu_times()
+                cpu_total += float(ct.user) + float(ct.system)
+                states.append(str(p.status()))
+            except Exception:
+                continue
+            try:
+                io = p.io_counters()
+                io_total += int(io.read_bytes) + int(io.write_bytes)
+                has_io = True
+            except Exception:
+                pass
+        info["has_psutil"] = True
+        info["cpu_time_s"] = cpu_total
+        info["io_bytes"] = io_total if has_io else None
+        info["states"] = states
+    except Exception:
+        pass
+    return info
+
+
+def _job_watcher_loop() -> None:
+    """Daemon thread monitoring active background jobs for completion, failure, or stalls."""
+    while True:
+        time.sleep(max(0.25, _DEFAULT_WATCH_INTERVAL_S))
+        now = time.time()
+        with _JOB_ALERT_LOCK:
+            job_ids = list(_BG_JOBS.keys())
+        for job_id in job_ids:
+            job = _BG_JOBS.get(job_id)
+            if not job or job.get("_alerted_done"):
+                continue
+            if job.get("status") == "stopped":
+                job["_alerted_done"] = True
+                continue
+
+            proc = job.get("proc")
+            pid = int(job.get("pid") or 0)
+            stdout_path = Path(job.get("stdout_log_path", ""))
+            stderr_path = Path(job.get("stderr_log_path", ""))
+
+            rc = proc.poll() if proc is not None else None
+            alive = (rc is None) if proc is not None else _is_pid_alive(pid)
+
+            so = _read_log_stream(stdout_path, tail_chars=1500, incremental=False)
+            se = _read_log_stream(stderr_path, tail_chars=1500, incremental=False)
+            cur_size = so["size_bytes"] + se["size_bytes"]
+            last_size = int(job.get("_last_output_bytes", -1))
+            if cur_size != last_size:
+                job["_last_output_bytes"] = cur_size
+                job["_last_progress_at"] = now
+
+            if not alive:
+                job["_alerted_done"] = True
+                for fh_key in ("stdout_fh", "stderr_fh"):
+                    fh = job.get(fh_key)
+                    if fh and not fh.closed:
+                        try:
+                            fh.flush()
+                            fh.close()
+                        except Exception:
+                            pass
+                if job.get("script_path"):
+                    Path(job["script_path"]).unlink(missing_ok=True)
+                    job["script_path"] = ""
+                ev_type = "completed" if rc == 0 else ("failed" if rc is not None else "finished")
+                job["status"] = "success" if rc == 0 else ("error" if rc is not None else "finished")
+                job["return_code"] = rc
+                _save_job_meta({k: v for k, v in job.items() if k not in ("proc", "stdout_fh", "stderr_fh") and not k.startswith("_")})
+                _emit_job_alert({
+                    "type": ev_type,
+                    "job_id": job_id,
+                    "pid": pid,
+                    "return_code": rc,
+                    "elapsed_s": round(now - float(job.get("started_at", now)), 1),
+                    "command": job.get("command", ""),
+                    "stdout_tail": so["text"],
+                    "stderr_tail": se["text"],
+                    "stdout_log_path": str(stdout_path),
+                    "stderr_log_path": str(stderr_path),
+                    "timestamp": now,
+                })
+                continue
+
+            # Multi-signal stall detection (alert only; never auto-kill)
+            stall_after_s = float(job.get("stall_after_s", _DEFAULT_STALL_AFTER_S))
+            if stall_after_s <= 0:
+                continue
+
+            act = _sample_process_activity(pid)
+            last_cpu = job.get("_last_cpu_time_s")
+            last_io = job.get("_last_io_bytes")
+            cpu_delta = None
+            io_delta = None
+            progressed = False
+
+            if act["has_psutil"]:
+                if last_cpu is None or (act["cpu_time_s"] - last_cpu) >= 0.05:
+                    progressed = True
+                if last_cpu is not None:
+                    cpu_delta = round(max(0.0, act["cpu_time_s"] - last_cpu), 3)
+                job["_last_cpu_time_s"] = act["cpu_time_s"]
+
+                if act["io_bytes"] is not None:
+                    if last_io is None or act["io_bytes"] > last_io:
+                        progressed = True
+                    if last_io is not None:
+                        io_delta = max(0, act["io_bytes"] - last_io)
+                    job["_last_io_bytes"] = act["io_bytes"]
+
+            if progressed:
+                job["_last_progress_at"] = now
+
+            last_progress_at = float(job.get("_last_progress_at", job.get("started_at", now)))
+            last_alert_at = float(job.get("_last_stall_alert_at", 0.0))
+            stalled_states = [s for s in act["states"] if s in ("zombie", "stopped")]
+            bad_state_trigger = bool(stalled_states) and (now - last_progress_at) >= min(10.0, stall_after_s)
+            flat_trigger = (now - last_progress_at) >= stall_after_s
+
+            if (flat_trigger or bad_state_trigger) and (now - last_alert_at) >= stall_after_s:
+                job["_last_stall_alert_at"] = now
+                reason = f"process state={','.join(stalled_states)}" if bad_state_trigger else (
+                    f"no new output, CPU, or I/O progress for {round(now - last_progress_at, 1)}s"
+                    if act["has_psutil"]
+                    else f"no new output for {round(now - last_progress_at, 1)}s (psutil unavailable)"
+                )
+                _emit_job_alert({
+                    "type": "possible_stall",
+                    "job_id": job_id,
+                    "pid": pid,
+                    "elapsed_s": round(now - float(job.get("started_at", now)), 1),
+                    "seconds_since_progress": round(now - last_progress_at, 1),
+                    "cpu_delta_s": cpu_delta,
+                    "io_delta_bytes": io_delta,
+                    "states": act["states"],
+                    "reason": reason,
+                    "command": job.get("command", ""),
+                    "stdout_tail": so["text"],
+                    "stderr_tail": se["text"],
+                    "stdout_log_path": str(stdout_path),
+                    "stderr_log_path": str(stderr_path),
+                    "timestamp": now,
+                })
+
+
+def _start_job_watcher() -> None:
+    global _WATCHER_STARTED
+    with _WATCHER_LOCK:
+        if _WATCHER_STARTED:
+            return
+        t = _threading.Thread(target=_job_watcher_loop, name="agi-job-watcher", daemon=True)
+        t.start()
+        _WATCHER_STARTED = True
+
+
+def consume_job_alerts(max_items: int = 20) -> str:
+    """Pop and return pending background job alerts (`completed`, `failed`, `possible_stall`)."""
+    with _JOB_ALERT_LOCK:
+        count = max(1, int(max_items))
+        items = _JOB_ALERTS[:count]
+        del _JOB_ALERTS[:count]
+    return json.dumps({
+        "status": "success",
+        "count": len(items),
+        "alerts": items,
+    })
+
+
+def list_background_commands() -> str:
+    """List tracked background jobs (in-memory and persisted on disk) with current status."""
+    seen: dict[str, dict] = {}
+    jdir = _jobs_dir()
+    for mf in sorted(jdir.glob("*.json")):
+        try:
+            meta = json.loads(mf.read_text(encoding="utf-8"))
+            jid = meta.get("job_id")
+            if jid:
+                seen[jid] = meta
+        except Exception:
+            continue
+    for jid, job in _BG_JOBS.items():
+        seen[jid] = {k: v for k, v in job.items() if k not in ("proc", "stdout_fh", "stderr_fh") and not k.startswith("_")}
+
+    rows = []
+    now = time.time()
+    for jid, meta in seen.items():
+        pid = int(meta.get("pid") or 0)
+        alive = _BG_JOBS[jid]["proc"].poll() is None if jid in _BG_JOBS else _is_pid_alive(pid)
+        rows.append({
+            "job_id": jid,
+            "pid": pid,
+            "status": "running" if alive else meta.get("status", "finished"),
+            "return_code": meta.get("return_code"),
+            "elapsed_s": round(now - float(meta.get("started_at", now)), 1),
+            "command": meta.get("command", ""),
+            "cwd": meta.get("cwd", ""),
+            "stdout_log_path": meta.get("stdout_log_path", ""),
+            "stderr_log_path": meta.get("stderr_log_path", ""),
+        })
+    return json.dumps({"status": "success", "count": len(rows), "jobs": rows})
+
+
+def _register_bg_job(
+    job_id: str,
+    proc: subprocess.Popen,
+    stdout_fh,
+    stderr_fh,
+    stdout_path: Path,
+    stderr_path: Path,
+    command: str,
+    abs_cwd: Path,
+    shell_info: dict,
+    started_at: float,
+    script_path: str = "",
+    stall_after_s: float | None = None,
+) -> dict:
+    meta = {
+        "job_id": job_id,
+        "pid": proc.pid,
+        "command": command,
+        "cwd": str(abs_cwd),
+        "os": sys.platform,
+        "shell": shell_info["path"],
+        "shell_kind": shell_info["kind"],
+        "started_at": started_at,
+        "stdout_log_path": str(stdout_path),
+        "stderr_log_path": str(stderr_path),
+        "stdout_offset": 0,
+        "stderr_offset": 0,
+        "status": "running",
+        "return_code": None,
+        "script_path": script_path,
+        "stall_after_s": _DEFAULT_STALL_AFTER_S if stall_after_s is None else float(stall_after_s),
+    }
+    _BG_JOBS[job_id] = {
+        **meta,
+        "proc": proc,
+        "stdout_fh": stdout_fh,
+        "stderr_fh": stderr_fh,
+    }
+    _save_job_meta(meta)
+    _start_job_watcher()
+    return meta
+
+
+def start_background_command(
+    command: str,
+    cwd: str = "",
+    interpreter: str = "auto",
+    env: dict | None = None,
+) -> str:
     """
-    Launch a long-running command (e.g. training, server, large build) in the background
-    writing output to `.agent_state/jobs/<job_id>.log` without blocking or timing out.
+    Launch a long-running command (e.g. training, server, large build) detached in the
+    background with separate persistent stdout/stderr logs and on-disk job metadata.
     """
     try:
         abs_cwd = Path(get_absolute_path(base_path_str, cwd)) if cwd else Path(base_path_str)
@@ -1024,84 +1566,149 @@ def start_background_command(command: str, cwd: str = "") -> str:
     if not abs_cwd.is_dir():
         return json.dumps({"status": "error", "error_message": f"Working directory not found: {cwd}"})
 
+    try:
+        shell_info = _resolve_shell(interpreter)
+    except RuntimeError as e:
+        return json.dumps({"status": "error", "error_message": str(e)})
+
+    run_env = _build_shell_env(env)
+    argv = _build_command_argv(command, shell_info)
     job_id = uuid.uuid4().hex[:8]
-    jobs_dir = Path(base_path_str) / ".agent_state" / "jobs"
-    jobs_dir.mkdir(parents=True, exist_ok=True)
-    log_path = jobs_dir / f"{job_id}.log"
+    jdir = _jobs_dir()
+    stdout_path = jdir / f"{job_id}.stdout.log"
+    stderr_path = jdir / f"{job_id}.stderr.log"
 
     try:
-        log_fh = open(log_path, "w", encoding="utf-8")
-        proc = subprocess.Popen(
-            command,
-            shell=True,
-            cwd=abs_cwd,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            text=True,
-            start_new_session=(os.name == "posix"),
-        )
-        _BG_JOBS[job_id] = {
-            "proc": proc,
-            "log_fh": log_fh,
-            "log_path": str(log_path),
-            "command": command,
-            "started_at": time.time(),
-        }
+        stdout_fh = open(stdout_path, "w", encoding="utf-8")
+        stderr_fh = open(stderr_path, "w", encoding="utf-8")
+        started_at = time.time()
+        proc = subprocess.Popen(argv, **_popen_kwargs(abs_cwd, run_env, stdout_fh, stderr_fh))
+        _register_bg_job(job_id, proc, stdout_fh, stderr_fh, stdout_path, stderr_path, command, abs_cwd, shell_info, started_at)
         return json.dumps({
             "status": "running",
             "job_id": job_id,
             "pid": proc.pid,
-            "log_path": str(log_path),
+            "stdout_log_path": str(stdout_path),
+            "stderr_log_path": str(stderr_path),
+            **_shell_state_snapshot(abs_cwd, shell_info, run_env),
             "message": f"Started background job '{job_id}'. Poll with check_background_command('{job_id}').",
         })
     except Exception as e:
         return json.dumps({"status": "error", "error_message": str(e)})
 
 
-def check_background_command(job_id: str, tail_chars: int = 4000) -> str:
-    """Check status and recent log output of a background job started by `start_background_command`."""
+def check_background_command(
+    job_id: str,
+    tail_chars: int = 4000,
+    incremental: bool = False,
+    wait_s: float = 0.0,
+) -> str:
+    """
+    Check status, progress timestamps, and separate stdout/stderr output of a background job.
+    Supports `incremental=True` (only new bytes since last poll) and `wait_s` (up to 60s).
+    Works even after harness restart using persisted `.agent_state/jobs/<job_id>.json`.
+    """
     job = _BG_JOBS.get(job_id)
-    if not job:
+    meta = _load_job_meta(job_id) if job is None else job
+    if not meta:
         return json.dumps({"status": "error", "error_message": f"Unknown background job_id '{job_id}'."})
 
-    proc = job["proc"]
-    rc = proc.poll()
-    if rc is not None and not job["log_fh"].closed:
-        job["log_fh"].flush()
-        job["log_fh"].close()
+    proc = job.get("proc") if job else None
+    pid = int(meta.get("pid") or 0)
+    deadline = time.time() + max(0.0, min(float(wait_s or 0.0), 60.0))
 
-    log_path = Path(job["log_path"])
-    tail = ""
-    if log_path.is_file():
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-        tail = text[-max(500, int(tail_chars)):]
+    rc = None
+    while True:
+        if proc is not None:
+            rc = proc.poll()
+            alive = rc is None
+        else:
+            alive = _is_pid_alive(pid)
+            rc = meta.get("return_code") if not alive else None
+        if not alive or time.time() >= deadline:
+            break
+        time.sleep(0.25)
+
+    if job and rc is not None:
+        for fh_key in ("stdout_fh", "stderr_fh"):
+            fh = job.get(fh_key)
+            if fh and not fh.closed:
+                try:
+                    fh.flush()
+                    fh.close()
+                except Exception:
+                    pass
+        if job.get("script_path"):
+            Path(job["script_path"]).unlink(missing_ok=True)
+            job["script_path"] = ""
+
+    stdout_path = Path(meta.get("stdout_log_path", ""))
+    stderr_path = Path(meta.get("stderr_log_path", ""))
+    so = _read_log_stream(stdout_path, int(meta.get("stdout_offset", 0)), int(tail_chars), incremental)
+    se = _read_log_stream(stderr_path, int(meta.get("stderr_offset", 0)), int(tail_chars), incremental)
+
+    meta["stdout_offset"] = so["new_offset"]
+    meta["stderr_offset"] = se["new_offset"]
+    status = "running" if alive else (
+        meta.get("status") if meta.get("status") == "stopped" else ("success" if rc == 0 else ("finished" if rc is None else "error"))
+    )
+    meta["status"] = status
+    meta["return_code"] = rc
+    _save_job_meta({k: v for k, v in meta.items() if k not in ("proc", "stdout_fh", "stderr_fh")})
+
+    last_mtime = max(so["mtime"], se["mtime"])
+    secs_since_output = round(max(0.0, time.time() - last_mtime), 1) if last_mtime > 0 else None
 
     return json.dumps({
-        "status": "running" if rc is None else ("success" if rc == 0 else "error"),
+        "status": status,
         "job_id": job_id,
-        "pid": proc.pid,
+        "pid": pid,
         "return_code": rc,
-        "elapsed_s": round(time.time() - job["started_at"], 1),
-        "log_path": str(log_path),
-        "recent_output": tail,
+        "elapsed_s": round(time.time() - float(meta.get("started_at", time.time())), 1),
+        "seconds_since_last_output": secs_since_output,
+        "stdout": so["text"],
+        "stderr": se["text"],
+        "stdout_size_bytes": so["size_bytes"],
+        "stderr_size_bytes": se["size_bytes"],
+        "stdout_truncated": so["truncated"],
+        "stderr_truncated": se["truncated"],
+        "stdout_log_path": str(stdout_path),
+        "stderr_log_path": str(stderr_path),
+        "cwd": meta.get("cwd", ""),
+        "shell": meta.get("shell", ""),
+        "os": meta.get("os", sys.platform),
     })
 
 
 def stop_background_command(job_id: str) -> str:
-    """Terminate a running background job by `job_id`."""
+    """Terminate a running background job and its entire child process tree by `job_id`."""
     job = _BG_JOBS.get(job_id)
-    if not job:
+    meta = _load_job_meta(job_id) if job is None else job
+    if not meta:
         return json.dumps({"status": "error", "error_message": f"Unknown background job_id '{job_id}'."})
-    proc = job["proc"]
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-    if not job["log_fh"].closed:
-        job["log_fh"].close()
-    return json.dumps({"status": "stopped", "job_id": job_id, "return_code": proc.returncode})
+
+    proc = job.get("proc") if job else None
+    pid = int(meta.get("pid") or 0)
+    if (proc is not None and proc.poll() is None) or (proc is None and _is_pid_alive(pid)):
+        _terminate_process_tree(proc, pid=pid)
+
+    if job:
+        for fh_key in ("stdout_fh", "stderr_fh"):
+            fh = job.get(fh_key)
+            if fh and not fh.closed:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+        if job.get("script_path"):
+            Path(job["script_path"]).unlink(missing_ok=True)
+            job["script_path"] = ""
+
+    rc = proc.returncode if proc is not None else None
+    meta["status"] = "stopped"
+    meta["return_code"] = rc
+    _save_job_meta({k: v for k, v in meta.items() if k not in ("proc", "stdout_fh", "stderr_fh")})
+    return json.dumps({"status": "stopped", "job_id": job_id, "pid": pid, "return_code": rc})
 
 
 def run_shell_command(
@@ -1109,11 +1716,14 @@ def run_shell_command(
     cwd: str = "",
     timeout: int = 120,
     background_on_timeout: bool = True,
+    interpreter: str = "auto",
+    env: dict | None = None,
 ) -> str:
     """
-    Execute a shell command within the project environment.
-    If it exceeds `timeout` seconds and `background_on_timeout=True`, detaches it into a
-    tracked background job instead of killing long-running work.
+    Execute a shell command portably (Linux/macOS/Windows) with non-interactive defaults,
+    separate stdout/stderr streams, and a full environment state snapshot.
+    If it exceeds `timeout` seconds and `background_on_timeout=True`, keeps it alive in the
+    background with persistent logs and on-disk metadata.
     """
     if _remote_active():
         remote_cmd = f"cd {shlex.quote(_remote_path(base_path_str, cwd))} && {command}" if cwd else command
@@ -1143,92 +1753,218 @@ def run_shell_command(
         logger.error(error_message)
         return json.dumps({"status": "error", "error_message": error_message})
 
-    logger.info(f"Executing command: '{command}' in '{abs_cwd}' (timeout={timeout}s)")
-    if background_on_timeout and timeout > 0:
-        job_id = uuid.uuid4().hex[:8]
-        jobs_dir = Path(base_path_str) / ".agent_state" / "jobs"
-        jobs_dir.mkdir(parents=True, exist_ok=True)
-        log_path = jobs_dir / f"{job_id}.log"
-        log_fh = open(log_path, "w", encoding="utf-8")
-        proc = subprocess.Popen(
-            command,
-            shell=True,
-            cwd=abs_cwd,
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            text=True,
-            start_new_session=(os.name == "posix"),
-        )
-        try:
-            rc = proc.wait(timeout=timeout)
-            log_fh.flush()
-            log_fh.close()
-            raw_out = log_path.read_text(encoding="utf-8", errors="replace")
-            clipped_out, truncated = _clip_head_tail(raw_out)
-            res = {
-                "status": "success" if rc == 0 else "error",
-                "stdout": clipped_out,
-                "stderr": "",
-                "return_code": rc,
-                "message": "Command executed successfully" if rc == 0 else "Command failed",
-            }
-            if truncated:
-                res["full_log_path"] = str(log_path)
-            else:
-                log_path.unlink(missing_ok=True)
-            return json.dumps(res)
-        except subprocess.TimeoutExpired:
-            _BG_JOBS[job_id] = {
-                "proc": proc,
-                "log_fh": log_fh,
-                "log_path": str(log_path),
-                "command": command,
-                "started_at": time.time(),
-            }
+    try:
+        shell_info = _resolve_shell(interpreter)
+    except RuntimeError as e:
+        return json.dumps({"status": "error", "error_message": str(e)})
+
+    run_env = _build_shell_env(env)
+    argv = _build_command_argv(command, shell_info)
+    return _execute_argv(argv, abs_cwd, shell_info, run_env, command, timeout, background_on_timeout)
+
+
+def _execute_argv(
+    argv: list[str],
+    abs_cwd: Path,
+    shell_info: dict,
+    run_env: dict,
+    display_cmd: str,
+    timeout: int = 120,
+    background_on_timeout: bool = True,
+    script_path: str = "",
+) -> str:
+    logger.info(f"Executing ({shell_info['name']}): '{display_cmd}' in '{abs_cwd}' (timeout={timeout}s)")
+    job_id = uuid.uuid4().hex[:8]
+    jdir = _jobs_dir()
+    stdout_path = jdir / f"{job_id}.stdout.log"
+    stderr_path = jdir / f"{job_id}.stderr.log"
+    started_at = time.time()
+    state = _shell_state_snapshot(abs_cwd, shell_info, run_env)
+
+    try:
+        stdout_fh = open(stdout_path, "w", encoding="utf-8")
+        stderr_fh = open(stderr_path, "w", encoding="utf-8")
+        proc = subprocess.Popen(argv, **_popen_kwargs(abs_cwd, run_env, stdout_fh, stderr_fh))
+    except Exception as e:
+        return json.dumps({
+            "status": "error",
+            "error_message": f"Error executing '{display_cmd}': {str(e)}",
+            **state,
+        })
+
+    try:
+        rc = proc.wait(timeout=timeout if timeout > 0 else None)
+        duration_s = round(time.time() - started_at, 3)
+        stdout_fh.flush()
+        stderr_fh.flush()
+        stdout_fh.close()
+        stderr_fh.close()
+
+        so = _read_log_stream(stdout_path, tail_chars=8000, incremental=False)
+        se = _read_log_stream(stderr_path, tail_chars=8000, incremental=False)
+
+        res = {
+            "status": "success" if rc == 0 else "error",
+            "stdout": so["text"],
+            "stderr": se["text"],
+            "stdout_truncated": so["truncated"],
+            "stderr_truncated": se["truncated"],
+            "return_code": rc,
+            "timed_out": False,
+            "duration_s": duration_s,
+            "message": "Command executed successfully" if rc == 0 else "Command failed",
+            **state,
+        }
+        if so["truncated"]:
+            res["stdout_log_path"] = str(stdout_path)
+        else:
+            stdout_path.unlink(missing_ok=True)
+        if se["truncated"]:
+            res["stderr_log_path"] = str(stderr_path)
+        else:
+            stderr_path.unlink(missing_ok=True)
+        if script_path:
+            Path(script_path).unlink(missing_ok=True)
+        return json.dumps(res)
+    except subprocess.TimeoutExpired:
+        duration_s = round(time.time() - started_at, 3)
+        if background_on_timeout and timeout > 0:
+            _register_bg_job(
+                job_id, proc, stdout_fh, stderr_fh, stdout_path, stderr_path,
+                display_cmd, abs_cwd, shell_info, started_at, script_path=script_path,
+            )
             return json.dumps({
                 "status": "running_in_background",
                 "job_id": job_id,
                 "pid": proc.pid,
-                "log_path": str(log_path),
+                "timed_out": True,
+                "duration_s": duration_s,
+                "stdout_log_path": str(stdout_path),
+                "stderr_log_path": str(stderr_path),
                 "message": (
                     f"Command still running after {timeout}s; kept alive in background as job '{job_id}'. "
-                    f"Use check_background_command('{job_id}') or bound_read_file('{log_path}') to monitor."
+                    f"Poll with check_background_command('{job_id}', incremental=True) or stop with stop_background_command('{job_id}')."
                 ),
+                **state,
             })
 
-    try:
-        process = subprocess.run(
-            command,
-            shell=True,
-            capture_output=True,
-            text=True,
-            cwd=abs_cwd,
-            timeout=timeout if timeout > 0 else None,
-            check=False,
-        )
-        clipped_out, trunc_out = _clip_head_tail(process.stdout)
-        clipped_err, trunc_err = _clip_head_tail(process.stderr)
-        result_dict = {
-            "status": "success" if process.returncode == 0 else "error",
-            "stdout": clipped_out,
-            "stderr": clipped_err,
-            "return_code": process.returncode,
-            "message": "Command executed successfully" if process.returncode == 0 else "Command failed",
-        }
-        if trunc_out or trunc_err:
-            full_log = _save_full_shell_log(command, process.stdout, process.stderr)
-            if full_log:
-                result_dict["full_log_path"] = full_log
-        return json.dumps(result_dict)
-    except subprocess.TimeoutExpired:
+        _terminate_process_tree(proc)
+        for fh in (stdout_fh, stderr_fh):
+            if not fh.closed:
+                try:
+                    fh.flush()
+                    fh.close()
+                except Exception:
+                    pass
+        so = _read_log_stream(stdout_path, tail_chars=4000, incremental=False)
+        se = _read_log_stream(stderr_path, tail_chars=4000, incremental=False)
+        if not so["truncated"]:
+            stdout_path.unlink(missing_ok=True)
+        if not se["truncated"]:
+            stderr_path.unlink(missing_ok=True)
+        if script_path:
+            Path(script_path).unlink(missing_ok=True)
         return json.dumps({
             "status": "error",
-            "error_message": f"Command timed out after {timeout}s and was terminated.",
+            "timed_out": True,
+            "duration_s": duration_s,
+            "stdout": so["text"],
+            "stderr": se["text"],
+            "error_message": f"Command timed out after {timeout}s and its process tree was terminated.",
+            **state,
         })
-    except Exception as e:
-        error_message = f"Error executing shell command '{command}': {str(e)}"
-        logger.error(error_message)
-        return json.dumps({"status": "error", "error_message": error_message})
+
+
+def run_shell_script(
+    script: str,
+    interpreter: str = "auto",
+    args: list[str] | None = None,
+    env: dict | None = None,
+    cwd: str = "",
+    timeout: int = 120,
+    background_on_timeout: bool = True,
+    strict: bool = True,
+    check_syntax: bool = True,
+) -> str:
+    """
+    Execute a raw multi-line shell script via a temporary file (no quoting/escaping bugs).
+    Runs a pre-flight syntax check when supported (`bash -n`, `sh -n`, `zsh -n`),
+    applies strict error flags by default (`set -euo pipefail` / `set -eu`),
+    and returns separate stdout/stderr streams plus full environment state.
+    """
+    try:
+        abs_cwd = Path(get_absolute_path(base_path_str, cwd)) if cwd else Path(base_path_str)
+    except ValueError as e:
+        return json.dumps({"status": "error", "error_message": str(e)})
+    if not abs_cwd.is_dir():
+        return json.dumps({"status": "error", "error_message": f"Working directory not found: {cwd}"})
+
+    try:
+        shell_info = _resolve_shell(interpreter)
+    except RuntimeError as e:
+        return json.dumps({"status": "error", "error_message": str(e)})
+
+    kind = shell_info["kind"]
+    name = shell_info["name"].lower()
+    run_env = _build_shell_env(env)
+    scripts_dir = Path(base_path_str) / ".agent_state" / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+
+    ext = ".ps1" if kind == "powershell" else (".cmd" if kind == "cmd" else (".py" if kind == "python" else ".sh"))
+    script_path = scripts_dir / f"script_{uuid.uuid4().hex[:8]}{ext}"
+
+    body = script
+    if strict and kind == "posix" and "set -e" not in body:
+        header = "set -euo pipefail\n" if name in ("bash", "zsh") else "set -eu\n"
+        if body.startswith("#!"):
+            first_nl = body.find("\n")
+            body = (body[: first_nl + 1] + header + body[first_nl + 1 :]) if first_nl != -1 else (body + "\n" + header)
+        else:
+            body = header + body
+    elif strict and kind == "powershell" and "ErrorActionPreference" not in body:
+        body = "$ErrorActionPreference = 'Stop'\n" + body
+
+    script_path.write_text(body, encoding="utf-8")
+
+    # Pre-flight syntax check
+    if check_syntax:
+        check_argv = None
+        if kind == "posix":
+            check_argv = [shell_info["path"], "-n", str(script_path)]
+        elif kind == "python":
+            check_argv = [shell_info["path"], "-m", "py_compile", str(script_path)]
+        if check_argv:
+            chk = subprocess.run(check_argv, capture_output=True, text=True, cwd=abs_cwd, env=run_env, timeout=15, check=False)
+            if chk.returncode != 0:
+                script_path.unlink(missing_ok=True)
+                return json.dumps({
+                    "status": "error",
+                    "error_message": "Script syntax check failed before execution.",
+                    "stdout": chk.stdout,
+                    "stderr": chk.stderr,
+                    "return_code": chk.returncode,
+                    "timed_out": False,
+                    **_shell_state_snapshot(abs_cwd, shell_info, run_env),
+                })
+
+    extra_args = [str(a) for a in (args or [])]
+    if kind == "powershell":
+        argv = [shell_info["path"], "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script_path), *extra_args]
+    elif kind == "cmd":
+        argv = [shell_info["path"], "/d", "/s", "/c", str(script_path), *extra_args]
+    else:
+        argv = [shell_info["path"], str(script_path), *extra_args]
+
+    return _execute_argv(
+        argv,
+        abs_cwd,
+        shell_info,
+        run_env,
+        display_cmd=f"<script:{script_path.name}>",
+        timeout=timeout,
+        background_on_timeout=background_on_timeout,
+        script_path=str(script_path),
+    )
 
 
 def create_virtual_environment(env_name: str = ".venv") -> str:

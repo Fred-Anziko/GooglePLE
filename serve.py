@@ -28,6 +28,7 @@ logger = logging.getLogger("ple.serve")
 
 # Stage 2 blocks external web search and custom external servers
 os.environ.setdefault("PLE_OFFLINE", "1")
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
 
 
 def _run_adk_sync(

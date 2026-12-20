@@ -749,3 +749,99 @@ def verify_engineering_deliverable(
         file_path=str(abs_path),
         size_bytes=size,
     )
+
+
+def index_project_manifest(
+    max_files: Annotated[int, Field(ge=1, le=500)] = 200,
+    output_path: Annotated[str, Field(description="Optional manifest output path; defaults to workspace/.agent_state or /tmp/googleple_state.")] = "",
+) -> str:
+    """
+    Zero-token upfront scan of workspace files producing a compact `project_manifest.json`
+    mapping filenames, categories (cad/bim/spreadsheet/pdf/document/email/code), sizes,
+    modified times, and possible revision/addendum flags so long-horizon tasks never miss
+    late-stage updates or re-read large files unnecessarily.
+    """
+    import tempfile
+    from datetime import datetime, timezone
+
+    ws = Path(dev_tools.base_path_str).resolve()
+    skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", ".agent_state", ".pytest_cache"}
+    cat_map = {
+        ".dxf": "cad", ".dwg": "cad", ".step": "cad", ".stp": "cad", ".iges": "cad", ".stl": "cad",
+        ".ifc": "bim", ".rvt": "bim", ".nwd": "bim",
+        ".xlsx": "spreadsheet", ".xls": "spreadsheet", ".csv": "spreadsheet", ".tsv": "spreadsheet",
+        ".pdf": "pdf",
+        ".docx": "document", ".doc": "document", ".md": "document", ".txt": "document",
+        ".eml": "email", ".msg": "email", ".mbox": "email",
+        ".py": "code", ".sh": "code", ".json": "data", ".yaml": "data", ".yml": "data",
+    }
+    rev_pat = re.compile(r"(rev[ _-]?\d+|addendum|amendment|errata|final|updated|corrigend|v[2-9]|_r\d+)", re.IGNORECASE)
+
+    files_out: List[Dict[str, Any]] = []
+    counts: Dict[str, int] = {}
+    revisions: List[str] = []
+
+    if ws.is_dir():
+        all_paths = []
+        for fp in ws.rglob("*"):
+            if any(part in skip_dirs for part in fp.relative_to(ws).parts):
+                continue
+            if fp.is_file() and not fp.name.startswith("."):
+                all_paths.append(fp)
+        all_paths.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+
+        for fp in all_paths[: int(max_files)]:
+            try:
+                st_info = fp.stat()
+                rel = str(fp.relative_to(ws))
+                ext = fp.suffix.lower()
+                cat = cat_map.get(ext, "other")
+                counts[cat] = counts.get(cat, 0) + 1
+                is_rev = bool(rev_pat.search(rel))
+                if is_rev:
+                    revisions.append(rel)
+                files_out.append({
+                    "path": rel,
+                    "category": cat,
+                    "ext": ext,
+                    "size_bytes": int(st_info.st_size),
+                    "modified_utc": datetime.fromtimestamp(st_info.st_mtime, tz=timezone.utc).isoformat(),
+                    "possible_revision": is_rev,
+                })
+            except OSError:
+                continue
+
+    manifest = {
+        "workspace": str(ws),
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "total_indexed": len(files_out),
+        "category_counts": counts,
+        "possible_revisions": revisions[:40],
+        "files": files_out,
+    }
+
+    target_candidates = []
+    if output_path:
+        target_candidates.append(Path(output_path))
+    target_candidates.extend([
+        ws / ".agent_state" / "project_manifest.json",
+        Path(tempfile.gettempdir()) / "googleple_state" / "project_manifest.json",
+    ])
+
+    written_to = ""
+    for cand in target_candidates:
+        try:
+            cand.parent.mkdir(parents=True, exist_ok=True)
+            cand.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            written_to = str(cand)
+            break
+        except OSError:
+            continue
+
+    return _ok(
+        f"Indexed {len(files_out)} workspace file(s) into {written_to or 'memory'}.",
+        manifest_path=written_to,
+        total_indexed=len(files_out),
+        category_counts=counts,
+        possible_revisions=revisions[:20],
+    )

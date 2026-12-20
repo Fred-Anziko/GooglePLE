@@ -82,32 +82,36 @@ if not os.environ.get("BASE_PATH"):
     notes_tools.set_notes_base_path(DEFAULT_WORKSPACE)
 
 
+def _is_dir_writable(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".write_test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
 def _resolve_writable_state_dir() -> Path:
     candidates = [
         HARNESS_DIR / ".agent_state",
+        Path(tempfile.gettempdir()) / "googleple_state",
         Path(tempfile.gettempdir()) / "agi_agent_state",
     ]
     for cand in candidates:
-        try:
-            cand.mkdir(parents=True, exist_ok=True)
-            probe = cand / ".write_test"
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink(missing_ok=True)
+        if _is_dir_writable(cand):
             return cand
-        except OSError:
-            continue
     return Path(tempfile.gettempdir())
 
 
 def _resolve_custom_tools_dir() -> Path:
     cand = (HARNESS_DIR / "custom_tools").resolve()
-    try:
-        cand.mkdir(parents=True, exist_ok=True)
+    if _is_dir_writable(cand):
         return cand
-    except OSError:
-        fallback = (STATE_DIR / "custom_tools").resolve()
-        fallback.mkdir(parents=True, exist_ok=True)
-        return fallback
+    fallback = (STATE_DIR / "custom_tools").resolve()
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
 
 
 STATE_DIR = _resolve_writable_state_dir()
@@ -182,7 +186,7 @@ def _build_model(model_override: Optional[str] = None) -> LiteLlm:
         model=model_name,
         api_base=api_base,
         api_key=api_key,
-        timeout=int(os.environ.get("GEM_DEV_ADK_TIMEOUT", "36000")),
+        timeout=int(os.environ.get("GEM_DEV_ADK_TIMEOUT", "1800")),
         num_retries=2,
     )
 
@@ -527,11 +531,14 @@ DEVELOPER_TOOLS: List[Callable[..., Any]] = wrap_tools([
     dev_tools.write_workspace_file,
     dev_tools.patch_system_file,
     dev_tools.run_shell_command,
+    dev_tools.run_shell_script,
     dev_tools.run_tests,
     dev_tools.map_codebase_symbols,
     dev_tools.start_background_command,
     dev_tools.check_background_command,
     dev_tools.stop_background_command,
+    dev_tools.list_background_commands,
+    dev_tools.consume_job_alerts,
     dev_tools.list_directory_contents,
     dev_tools.create_directory,
     dev_tools.delete_path,
@@ -713,7 +720,7 @@ apply_persisted_evolutions(_AGENT_REGISTRY)
 # ADK 2.0 Graph Workflow with Automatic Retry, Checkpointing & Resume
 # ---------------------------------------------------------------------------
 
-_MAX_COLLAB_ROUNDS = max(1, int(os.environ.get("PLE_MAX_COLLAB_ROUNDS") or os.environ.get("GEM_DEV_MAX_ROUNDS", "12")))
+_MAX_COLLAB_ROUNDS = max(1, int(os.environ.get("PLE_MAX_COLLAB_ROUNDS") or os.environ.get("GEM_DEV_MAX_ROUNDS", "5")))
 _MAX_EVOLUTION_PASSES = int(os.environ.get("PLE_MAX_EVOLUTION_PASSES", "2"))
 _CHECKPOINT_FILE = STATE_DIR / "workflow_checkpoints.json"
 _NODE_RETRY_CONFIG = RetryConfig(
@@ -850,12 +857,19 @@ def init_run(node_input: Any, ctx: Context) -> str:
         ctx.state["run_id"] = _resolve_run_id(ctx, raw_prompt, turn_idx)
         ctx.state["failed_steps"] = []
         ctx.state["evolution_count"] = 0
+        try:
+            manifest_res = json.loads(solver_tools.index_project_manifest(output_path=str(STATE_DIR / "project_manifest.json")))
+            ctx.state["project_manifest_path"] = manifest_res.get("manifest_path", "")
+            ctx.state["project_file_count"] = manifest_res.get("total_indexed", 0)
+            ctx.state["project_revisions"] = manifest_res.get("possible_revisions", [])
+        except Exception as exc:
+            logger.warning(f"Could not index project manifest: {exc}")
     ctx.state["collab_round"] = 1
     ctx.state["last_task"] = raw_prompt
     return raw_prompt
 
 
-_NUM_PARALLEL_CANDIDATES = max(1, int(os.environ.get("GEM_DEV_PARALLEL_CANDIDATES", "3")))
+_NUM_PARALLEL_CANDIDATES = max(1, int(os.environ.get("GEM_DEV_PARALLEL_CANDIDATES", "1")))
 def _build_candidate_prompts(agent_name: str, task_text: str, round_num: int, count: int) -> List[str]:
     tag = "dev" if "dev" in agent_name.lower() else ("solver" if "solver" in agent_name.lower() else "web")
     prompts: List[str] = []
@@ -1074,6 +1088,35 @@ async def collaboration_router(node_input: Any, ctx: Context):
     yield Event(route=route, data=task)
 
 
+def _detect_struggle_signals(ctx: Context) -> Dict[str, Any]:
+    """Zero-token deterministic check for repeated tool errors or failed/stalled background jobs."""
+    signals: Dict[str, Any] = {"has_struggle": False, "error_count": 0, "job_alerts": []}
+    if ctx.state.get("failed_steps"):
+        signals["has_struggle"] = True
+    last_out = str(ctx.state.get("last_collab_output", ""))
+    if '"status": "error"' in last_out:
+        signals["has_struggle"] = True
+    try:
+        tel_raw = inspect_agent_telemetry(status_filter="error")
+        tel = json.loads(tel_raw) if isinstance(tel_raw, str) else {}
+        entries = tel.get("entries") or tel.get("events") or []
+        signals["error_count"] = len(entries)
+        if len(entries) >= 2:
+            signals["has_struggle"] = True
+    except Exception:
+        pass
+    try:
+        alert_raw = dev_tools.consume_job_alerts(max_items=10)
+        alert_data = json.loads(alert_raw) if isinstance(alert_raw, str) else {}
+        bad = [a for a in (alert_data.get("alerts") or []) if a.get("type") in ("failed", "possible_stall")]
+        if bad:
+            signals["job_alerts"] = bad
+            signals["has_struggle"] = True
+    except Exception:
+        pass
+    return signals
+
+
 @node(name="collaboration_evaluator", rerun_on_resume=True, retry_config=_NODE_RETRY_CONFIG)
 async def collaboration_evaluator(node_input: Any, ctx: Context):
     """
@@ -1083,10 +1126,9 @@ async def collaboration_evaluator(node_input: Any, ctx: Context):
     """
     round_num = int(ctx.state.get("collab_round", 1))
     evo_count = int(ctx.state.get("evolution_count", 0))
-    has_failures = bool(ctx.state.get("failed_steps")) or '"status": "error"' in str(
-        ctx.state.get("last_collab_output", "")
-    )
-    if has_failures and evo_count < _MAX_EVOLUTION_PASSES and round_num < _MAX_COLLAB_ROUNDS:
+    struggle = _detect_struggle_signals(ctx)
+    if struggle["has_struggle"] and evo_count < _MAX_EVOLUTION_PASSES and round_num < _MAX_COLLAB_ROUNDS:
+        ctx.state["struggle_signals"] = struggle
         yield Event(route="evolve", data=ctx.state.get("last_collab_output", node_input))
         return
 
@@ -1131,12 +1173,15 @@ async def evolution_step(node_input: Any, ctx: Context):
     round_num = int(ctx.state.get("collab_round", 1))
     ctx.state["evolution_count"] = int(ctx.state.get("evolution_count", 0)) + 1
     failed = list(ctx.state.get("failed_steps", []))
-    retry_route = _infer_retry_route(failed)
+    struggle = dict(ctx.state.get("struggle_signals") or {})
+    retry_route = _infer_retry_route(failed) if failed else "solver"
     ctx.state["failed_steps"] = []
+    ctx.state["struggle_signals"] = {}
 
     evolution_prompt = (
         "Team Evolution & Monitoring Pass:\n"
         f"Failures recorded in this run: {json.dumps(failed, default=str)}\n"
+        f"Telemetry struggle signals: {json.dumps(struggle, default=str)}\n"
         "1. Call `inspect_agent_telemetry(status_filter='error')`, `query_failure_ledger()`, and `get_evolution_status()` "
         "to review recent errors and prior failure modes.\n"
         "2. Call `record_counterfactual_failure(...)` to log the failed check, violated physical/code/tool constraint, "
@@ -1144,9 +1189,9 @@ async def evolution_step(node_input: Any, ctx: Context):
         "3. Only create/register a real custom tool in `custom_tools/` if a concrete capability "
         "or existing CLI/Python library was missing. NEVER invent fake shell commands for "
         "transient timeout or 'Dynamic node' errors.\n"
-        "3. Call `evolve_agent_behavior` if a concise behavioral rule will prevent repeating a "
+        "4. Call `evolve_agent_behavior` if a concise behavioral rule will prevent repeating a "
         "concrete mistake (e.g. avoiding slow nested AgentTool loops when the peer already ran).\n"
-        "4. Return a brief summary of what was diagnosed or evolved."
+        "5. Return a brief summary of what was diagnosed or evolved."
     )
     try:
         evolution_summary = await ctx.run_node(developerAgent, node_input=evolution_prompt)
@@ -1172,17 +1217,54 @@ async def evolution_step(node_input: Any, ctx: Context):
     yield Event(route="done", data=f"{node_input}\n\n### Evolution Report\n{evolution_summary}")
 
 
+def _run_completion_guard() -> str:
+    """Deterministically verify deliverables listed in state_vector.json before final return."""
+    checks: List[str] = []
+    deliverables: List[str] = []
+    try:
+        sv_raw = notes_tools.read_state_vector()
+        sv = json.loads(sv_raw) if isinstance(sv_raw, str) else (sv_raw or {})
+        raw_items = sv.get("deliverables") or []
+        for item in raw_items:
+            if isinstance(item, str) and item.strip():
+                deliverables.append(item.strip())
+            elif isinstance(item, dict) and item.get("path"):
+                deliverables.append(str(item["path"]).strip())
+    except Exception:
+        return ""
+    if not deliverables:
+        return ""
+    for rel in deliverables[:20]:
+        try:
+            raw = solver_tools.verify_engineering_deliverable(file_path=rel)
+            parsed = json.loads(raw) if isinstance(raw, str) else {}
+            status = str(parsed.get("status") or "error").lower()
+            if status in ("ok", "success"):
+                checks.append(f"- PASS: `{rel}`")
+            else:
+                reason = parsed.get("message") or parsed.get("error_message") or parsed.get("issues") or "validation failed"
+                checks.append(f"- FAIL: `{rel}` — {reason}")
+        except Exception as exc:
+            checks.append(f"- FAIL: `{rel}` — {exc}")
+    return "### Pre-Delivery Verification\n" + "\n".join(checks)
+
+
 @node(name="finalize_output", rerun_on_resume=True)
 def finalize_output(node_input: Any, ctx: Context) -> str:
-    """Return the final synthesized result and clear the completed run's checkpoint."""
+    """Run deterministic completion guard, clear checkpoint, and return the final result."""
+    guard_report = _run_completion_guard()
     _clear_run_checkpoint(str(ctx.state.get("run_id", "")))
     payload = node_input or ctx.state.get("last_collab_output") or ctx.state.get("last_manager_review") or ""
     if isinstance(payload, dict):
         parts = [f"### {k}\n{v}" for k, v in payload.items() if v]
-        return "\n\n".join(parts) if parts else json.dumps(payload, default=str)
-    if isinstance(payload, list):
-        return "\n\n".join(str(x) for x in payload if x)
-    return str(payload or "")
+        body = "\n\n".join(parts) if parts else json.dumps(payload, default=str)
+    elif isinstance(payload, list):
+        body = "\n\n".join(str(x) for x in payload if x)
+    else:
+        body = str(payload or "")
+    if guard_report:
+        return f"{body}\n\n{guard_report}" if body else guard_report
+    return body
 
 
 root_agent = Workflow(
@@ -1190,8 +1272,8 @@ root_agent = Workflow(
     rerun_on_resume=True,
     retry_config=_WORKFLOW_RETRY_CONFIG,
     edges=[
-        # 1. Specialists receive the raw prompt directly in parallel (zero upfront manager bias)
-        (START, init_run, (developer_parallel_step, solver_parallel_step)),
+        # 1. solverAgent leads every task first; developerAgent runs on-demand (AgentTool, struggle telemetry, or manager route)
+        (START, init_run, solver_step),
         # 2. Fan-in from parallel branches to JoinNode, then to manager_review_step
         ((developer_parallel_step, solver_parallel_step), parallel_join, manager_review_step),
         # 3. Single-agent follow-up branches also feed into manager_review_step
