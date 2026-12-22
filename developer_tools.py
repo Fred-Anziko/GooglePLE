@@ -4,12 +4,10 @@ import regex as re
 import uuid
 import json
 import os
-import tempfile
 import sys
 import logging
 import shlex
 import taskbridge_adapter
-import subprocess
 import requests
 import venv
 from pathlib import Path
@@ -18,6 +16,9 @@ from pydantic import Field
 import git
 from concurrent.futures import ThreadPoolExecutor
 import shutil  # For directory operations like copying/deleting
+import hashlib
+import tempfile
+import re
 
 # Configure logging
 logging.basicConfig(
@@ -29,18 +30,7 @@ logger = logging.getLogger('developerAgent.tools')
 MAX_SHELL_CHARS = int(os.environ.get("GEM_DEV_MAX_SHELL_CHARS", "8000"))
 _HARNESS_DIR = Path(__file__).resolve().parent
 _ALLOWED_HARNESS_SUBDIRS = ("workspace", "custom_tools", ".agent_state")
-
 _SKIP_DIRS = {
-    ".git",
-    ".venv",
-    "venv",
-    "node_modules",
-    "__pycache__",
-    ".mypy_cache",
-    ".pytest_cache",
-    "dist",
-    "build",
-    ".agent_state",
 }
 
 
@@ -105,7 +95,6 @@ def _resolve_initial_base_path() -> str:
 
     return str(Path.cwd().resolve())
 
-
 def ensure_base_path_exists(base_path: str) -> bool:
     """
     Ensure the base directory exists.
@@ -158,13 +147,10 @@ def _get_venv_executable(executable_name: str, env_name: str = ".venv") -> Path:
     exe_suffix = ".exe" if os.name == "nt" else ""
     return bin_dir / f"{executable_name}{exe_suffix}"
 
-
 def _get_venv_python(env_name: str = ".venv") -> str:
     """Return the venv Python executable if it exists, otherwise `sys.executable`."""
     venv_python = _get_venv_executable("python", env_name)
     return str(venv_python) if venv_python.exists() else sys.executable
-
-
 
 def _remote_active() -> bool:
     return taskbridge_adapter.get_active_session()[0] is not None
@@ -178,6 +164,7 @@ def _remote_path(base_path: str, file_path: str) -> str:
     return os.path.join(base_path or "/app", file_path)
 
 
+
 def _is_protected_target(file_path: str) -> bool:
     if os.environ.get("PLE_ALLOW_SELF_EDIT") == "1" or os.environ.get("AGI_ALLOW_SELF_EDIT") == "1":
         return False
@@ -188,6 +175,7 @@ def _is_protected_target(file_path: str) -> bool:
         top = rel.parts[0] if rel.parts else ""
         return top not in _ALLOWED_HARNESS_SUBDIRS
     return False
+
 
 def read_file(base_path: str, file_path: str) -> str:
     """
@@ -242,6 +230,72 @@ def read_file(base_path: str, file_path: str) -> str:
         logger.error(error_message)
         return json.dumps({"status": "error", "error_message": f"Failed to read file: {str(e)}"})
 
+def _atomic_write_text(abs_path:Path, content:str) -> str:
+    """write UTF-8 text via same-dir temp file + fsync + os.replace;returns 12-char sha256"""
+    abs_path.parent.mkdir(parents=True, exist_ok=True)
+    data = content.encode("utf-8")
+    fd, tmp_name = tempfile.mkdtemp(dir=str(abs_path.parent),prefix=f".{abs_path.name}.",suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as tf:
+            tf.write(data)
+            tf.flush()
+            try:
+                os.fsync(tf.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, abs_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return hashlib.sha256(data).hexdigest()[:12]
+
+def _check_duplicate_candidates(base_path: str, file_path: str, abs_path: Path) -> List[str]:
+    """Detect existing near duplicate files"""
+    if abs_path.exists():
+        return []
+    root = Path(base_path).resolve()
+    name_low = abs_path.name.lower()
+    stem_norm = re.sub(
+        r"([_-](v\d+|r\d+|copy|final|backup|bak|new|updated|fixed|draft|old|\d+))+$",
+        "",
+        abs_path.stem.lower(),
+    )
+    skip = {".git","__pycache__",".venv","venv","node_modules",".agent_state",".pytest_cache"}
+    hits: List[str] = []
+    if abs_path.parent.is_dir():
+        for sibling in abs_path.parent.iterdir():
+            if not sibling.isfile() or sibling.suffix.lower() != abs_path.suffix.lower():
+                continue
+            sib_norm = re.sub(
+                r"([_-](v\d+|r\d+|rev\d+|copy|final|backup|new|updated|fixed|draft|old|\d+))+$",
+                "",
+                sibling.stem.lower(),
+            )
+            if sibling.name.lower() == name_low or (stem_norm and len(stem_norm) >= 3 and sib_norm == stem_norm):
+                try:
+                    hits.append(str(sibling.relative_to(root)))
+                except ValueError:
+                    hits.append(str(sibling))
+    if len(hits) < 3 and root.is_dir():
+        checked = 0
+        for cand in root.rglob(abs_path.name):
+            checked += 1
+            if checked > 20:
+                break
+            if any(part in skip for part in cand.parts) or cand == abs_path:
+                continue
+            if cand.is_file():
+                try:
+                    rel = str(cand.relative_to(root))
+                except ValueError:
+                    rel = str(cand)
+                if rel not in hits:
+                    hits.append(rel)
+    return hits[:5]
+    
 
 def write_file(base_path: str, file_path: str, content: str) -> str:
     """
@@ -260,7 +314,7 @@ def write_file(base_path: str, file_path: str, content: str) -> str:
             "status": "error",
             "error_message": (
                 f"Refusing to overwrite protected harness file '{file_path}'. "
-                "Write task deliverables to a dedicated deliverable file instead."
+                "Write task deliverables inside the active working directory, custom_tools/, or .agent_state/."
             ),
         })
     if _remote_active():
@@ -281,15 +335,20 @@ def write_file(base_path: str, file_path: str, content: str) -> str:
         logger.error(str(e))
         return json.dumps({"status": "error", "error_message": str(e)})
 
-    os.makedirs(abs_path.parent, exist_ok=True)
+    dup_hits = _check_duplicate_candidates(base_path,file_path,abs_path)
     try:
-        with open(abs_path, 'w', encoding='utf-8') as f:
-            f.write(content)
+        sha12 = _atomic_write_text(abs_path, content)
         result_dict = {
             "status": "success",
             "message": f"File write successful: {file_path}",
-            "file_path": str(abs_path)
+            "file_path": str(abs_path),
+            "sha256": sha12,
         }
+        if dup_hits:
+            result_dict["duplicate_warning"] = (
+                f"Similar existing file(s) found: {dup_hits}."
+                "Prefer patch_file() on the canonical file instead of creating versioned copies."
+            )
         logger.debug(f"Successfully wrote to file: {file_path}")
         return json.dumps(result_dict)
     except PermissionError as e:
@@ -459,7 +518,6 @@ base_path_str = _resolve_initial_base_path()
 DEFAULT_WORKSPACE = base_path_str
 config_dir_str = str(Path(base_path_str) / "configs")
 system_config_path_str = str(Path(config_dir_str) / "system_config.json")
-
 try:
     if not ensure_base_path_exists(base_path_str):
         raise PermissionError(f"Base path not writable: {base_path_str}")
@@ -479,6 +537,11 @@ system_config_json_str = (
     if Path(system_config_path_str).exists()
     else ""
 )
+
+ensure_base_path_exists(base_path_str)
+os.makedirs(config_dir_str, exist_ok=True)
+
+system_config_json_str = load_config(system_config_path_str)
 system_config = json.loads(system_config_json_str) if system_config_json_str else {}
 
 
@@ -522,6 +585,83 @@ def set_base_path(new_base_path: str) -> str:
         "base_path": base_path_str
     })
 
+
+
+
+# --- Clean LLM-Facing Workspace Wrappers (base_path bound to DEFAULT_WORKSPACE) ---
+
+
+def read_workspace_file(
+    file_path: Annotated[
+        str,
+        Field(
+            min_length=1,
+            description=(
+                "Path to the file to read, relative to the workspace root "
+                "(e.g. 'agent.py' or 'custom_tools/cad_tool.py')."
+            ),
+        ),
+    ],
+) -> str:
+    """Read a file inside the default workspace without requiring `base_path`."""
+    return read_file(DEFAULT_WORKSPACE, file_path)
+
+
+def write_workspace_file(
+    file_path: Annotated[
+        str,
+        Field(
+            min_length=1,
+            description=(
+                "Path to the file to write, relative to the workspace root "
+                "(e.g. 'custom_tools/cad_tool.py')."
+            ),
+        ),
+    ],
+    content: Annotated[
+        str,
+        Field(description="Full text content to write into the file."),
+    ],
+) -> str:
+    """Write content to a file inside the default workspace without requiring `base_path`."""
+    return write_file(DEFAULT_WORKSPACE, file_path, content)
+
+
+def read_workspace_file_slice(
+    file_path: Annotated[
+        str,
+        Field(
+            min_length=1,
+            description="Path to the file to read, relative to the workspace root.",
+        ),
+    ],
+    start_line: Annotated[int, Field(ge=1, description="1-based starting line number.")] = 1,
+    num_lines: Annotated[int, Field(ge=1, le=200, description="Number of lines to read (1-200).")] = 120,
+) -> str:
+    """Read a line-numbered slice of a file inside the default workspace."""
+    return read_file_slice(DEFAULT_WORKSPACE, file_path, start_line=start_line, num_lines=num_lines)
+
+
+def grep_workspace_file(
+    file_path: Annotated[
+        str,
+        Field(
+            min_length=1,
+            description="Path to the file to search, relative to the workspace root.",
+        ),
+    ],
+    query: Annotated[str, Field(min_length=1, description="Case-insensitive search query.")],
+    context_lines: Annotated[int, Field(ge=0, le=20, description="Surrounding context lines (0-20).")] = 2,
+    max_matches: Annotated[int, Field(ge=1, le=100, description="Maximum matches to return (1-100).")] = 40,
+) -> str:
+    """Search a single file inside the default workspace for `query`."""
+    return grep_file(
+        DEFAULT_WORKSPACE,
+        file_path,
+        query,
+        context_lines=context_lines,
+        max_matches=max_matches,
+    )
 
 # --- Existing Tool Implementations (with docstrings) ---
 
@@ -789,9 +929,6 @@ def debug_check(agent_name: str, debug_query: str) -> str:
 
 
 # --- Directory, File, and Shell Functions ---
-
-
-
 def read_workspace_file(
     file_path: Annotated[
         str,
@@ -842,7 +979,6 @@ def grep_workspace_file(
 ) -> str:
     """Search for matching lines inside a workspace file (`DEFAULT_WORKSPACE`)."""
     return grep_file(DEFAULT_WORKSPACE, file_path, query, context_lines=context_lines, max_matches=max_matches)
-
 
 def list_directory_contents(dir_path: str = "", include_hidden: bool = False, recursive: bool = False) -> str:
     """
@@ -3301,3 +3437,185 @@ def map_codebase_symbols(dir_path: str = "", max_files: int = 80) -> str:
             break
 
     return json.dumps({"status": "success", "file_count": len(entries), "files": entries})
+
+
+def _undo_log_path() -> Path:
+    state = Path(base_path_str).resolve() / ".agent_state"
+    state.mkdir(parents=True, exist_ok=True)
+    return state / "undo_patches.jsonl"
+
+
+def patch_file(
+    file_path: str,
+    old_text: str,
+    new_text: str,
+    dry_run: bool = False,
+    expected_count: int = 1,
+) -> str:
+    """Apply a surgical find-and-replace patch to a single file without rewriting unrelated content.
+
+    Records only the minimal (old_text -> new_text) undo entry in .agent_state/undo_patches.jsonl
+    instead of duplicating the entire file. Use dry_run=True to preview a unified diff safely.
+    """
+    import difflib
+    import time
+    import uuid
+
+    try:
+        target = Path(get_absolute_path(base_path_str, file_path))
+    except ValueError as e:
+        return json.dumps({"status": "error", "error_message": str(e)})
+
+    if not target.is_file():
+        return json.dumps({"status": "error", "error_message": f"File not found: {file_path}"})
+    if not old_text:
+        return json.dumps({"status": "error", "error_message": "old_text must be non-empty for targeted patching."})
+
+    try:
+        original = target.read_text(encoding="utf-8")
+    except Exception as e:
+        return json.dumps({"status": "error", "error_message": f"Failed to read file: {e}"})
+
+    count = original.count(old_text)
+    if count != expected_count:
+        return json.dumps({
+            "status": "error",
+            "error_message": (
+                f"Expected {expected_count} exact match(es) for old_text in '{file_path}', "
+                f"found {count}. Aborting without modifying the file."
+            ),
+            "matches_found": count,
+        })
+
+    updated = original.replace(old_text, new_text, expected_count)
+    diff = "".join(difflib.unified_diff(
+        original.splitlines(keepends=True),
+        updated.splitlines(keepends=True),
+        fromfile=f"a/{file_path}",
+        tofile=f"b/{file_path}",
+        n=2,
+    ))
+
+    if dry_run:
+        return json.dumps({
+            "status": "preview",
+            "file_path": file_path,
+            "matches_found": count,
+            "diff": diff,
+            "written": False,
+        })
+
+    try:
+        _atomic_write_text(target,updated)
+    except Exception as e:
+        return json.dumps({"status": "error", "error_message": f"Failed to write patch: {e}"})
+
+    patch_id = f"patch_{uuid.uuid4().hex[:8]}"
+    entry = {
+        "id": patch_id,
+        "file_path": str(target),
+        "rel_path": file_path,
+        "old_text": old_text,
+        "new_text": new_text,
+        "count": expected_count,
+        "timestamp": time.time(),
+        "reverted": False,
+    }
+    try:
+        with open(_undo_log_path(), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+    except Exception as e:
+        return json.dumps({
+            "status": "patched",
+            "patch_id": patch_id,
+            "file_path": file_path,
+            "diff": diff,
+            "undo_warning": f"Applied patch, but could not record undo entry: {e}",
+        })
+
+    return json.dumps({
+        "status": "patched",
+        "patch_id": patch_id,
+        "file_path": file_path,
+        "diff": diff,
+        "written": True,
+    })
+
+
+def undo_last_patch(file_path: str = "", patch_id: str = "") -> str:
+    """Revert the most recent un-reverted patch recorded by patch_file().
+
+    Refuses to overwrite if the patched text was edited manually afterward.
+    """
+    import difflib
+
+    log_path = _undo_log_path()
+    if not log_path.is_file():
+        return json.dumps({"status": "error", "error_message": "No patch history found."})
+
+    entries = []
+    for line in log_path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            try:
+                entries.append(json.loads(line))
+            except Exception:
+                continue
+
+    filter_abs = ""
+    if file_path:
+        try:
+            filter_abs = str(Path(get_absolute_path(base_path_str, file_path)))
+        except ValueError as e:
+            return json.dumps({"status": "error", "error_message": str(e)})
+
+    chosen_idx = None
+    for idx in range(len(entries) - 1, -1, -1):
+        ent = entries[idx]
+        if ent.get("reverted"):
+            continue
+        if patch_id and ent.get("id") != patch_id:
+            continue
+        if filter_abs and ent.get("file_path") != filter_abs:
+            continue
+        chosen_idx = idx
+        break
+
+    if chosen_idx is None:
+        return json.dumps({"status": "error", "error_message": "No matching un-reverted patch found."})
+
+    ent = entries[chosen_idx]
+    target = Path(ent["file_path"])
+    if not target.is_file():
+        return json.dumps({"status": "error", "error_message": f"Target file no longer exists: {ent.get('rel_path', target)}"})
+
+    current = target.read_text(encoding="utf-8")
+    new_text = ent["new_text"]
+    old_text = ent["old_text"]
+    expected = int(ent.get("count", 1))
+    if current.count(new_text) != expected:
+        return json.dumps({
+            "status": "error",
+            "error_message": (
+                f"Cannot safely undo {ent['id']}: file content changed after patching "
+                f"(expected {expected} match(es) of patched text, found {current.count(new_text)})."
+            ),
+        })
+
+    reverted = current.replace(new_text, old_text, expected)
+    diff = "".join(difflib.unified_diff(
+        current.splitlines(keepends=True),
+        reverted.splitlines(keepends=True),
+        fromfile=f"a/{ent.get('rel_path', target.name)}",
+        tofile=f"b/{ent.get('rel_path', target.name)}",
+        n=2,
+    ))
+    target.write_text(reverted, encoding="utf-8")
+    entries[chosen_idx]["reverted"] = True
+    log_path.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+
+    return json.dumps({
+        "status": "reverted",
+        "patch_id": ent["id"],
+        "file_path": ent.get("rel_path", str(target)),
+        "diff": diff,
+    })
