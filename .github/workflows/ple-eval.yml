@@ -1,0 +1,29 @@
+name: GooglePLE Eval
+
+on:
+  workflow_dispatch:
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout GooglePLE
+        uses: actions/checkout@v4
+
+      - name: Run eval and generate figures
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          chmod +x scripts/gcp_eval_and_visualize.sh
+          ./scripts/gcp_eval_and_visualize.sh
+
+      - name: Upload results and figures
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: googleple-results
+          path: |
+            artifacts/
+            figures/*.png
