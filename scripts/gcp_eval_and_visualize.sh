@@ -72,7 +72,7 @@ class H(BaseHTTPRequestHandler):
         if m.startswith("google-cloud/"):
             m = m.split("/", 1)[1]
         primary_m = f"{PREFIX}{m}" if (PREFIX and "/" not in m) else m
-        fallback_m = os.environ.get("PROXY_FALLBACK_MODEL", "gemini-2.5-flash")
+        fallback_m = os.environ.get("PROXY_FALLBACK_MODEL", "gemini-3.5-flash-lite")
         if PREFIX and "/" not in fallback_m:
             fallback_m = f"{PREFIX}{fallback_m}"
         candidates = [primary_m, fallback_m] if fallback_m != primary_m else [primary_m]
