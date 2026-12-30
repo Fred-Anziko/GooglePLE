@@ -529,6 +529,8 @@ DEVELOPER_TOOLS: List[Callable[..., Any]] = wrap_tools([
     dev_tools.grep_workspace_file,
     dev_tools.grep_system_file,
     dev_tools.write_workspace_file,
+    dev_tools.patch_file,
+    dev_tools.undo_last_patch,
     dev_tools.patch_system_file,
     dev_tools.run_shell_command,
     dev_tools.run_shell_script,

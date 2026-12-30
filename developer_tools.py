@@ -4,10 +4,12 @@ import regex as re
 import uuid
 import json
 import os
+import tempfile
 import sys
 import logging
 import shlex
 import taskbridge_adapter
+import subprocess
 import requests
 import venv
 from pathlib import Path
@@ -16,9 +18,6 @@ from pydantic import Field
 import git
 from concurrent.futures import ThreadPoolExecutor
 import shutil  # For directory operations like copying/deleting
-import hashlib
-import tempfile
-import re
 
 # Configure logging
 logging.basicConfig(
@@ -30,7 +29,18 @@ logger = logging.getLogger('developerAgent.tools')
 MAX_SHELL_CHARS = int(os.environ.get("GEM_DEV_MAX_SHELL_CHARS", "8000"))
 _HARNESS_DIR = Path(__file__).resolve().parent
 _ALLOWED_HARNESS_SUBDIRS = ("workspace", "custom_tools", ".agent_state")
+
 _SKIP_DIRS = {
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    "dist",
+    "build",
+    ".agent_state",
 }
 
 
@@ -95,6 +105,7 @@ def _resolve_initial_base_path() -> str:
 
     return str(Path.cwd().resolve())
 
+
 def ensure_base_path_exists(base_path: str) -> bool:
     """
     Ensure the base directory exists.
@@ -147,10 +158,13 @@ def _get_venv_executable(executable_name: str, env_name: str = ".venv") -> Path:
     exe_suffix = ".exe" if os.name == "nt" else ""
     return bin_dir / f"{executable_name}{exe_suffix}"
 
+
 def _get_venv_python(env_name: str = ".venv") -> str:
     """Return the venv Python executable if it exists, otherwise `sys.executable`."""
     venv_python = _get_venv_executable("python", env_name)
     return str(venv_python) if venv_python.exists() else sys.executable
+
+
 
 def _remote_active() -> bool:
     return taskbridge_adapter.get_active_session()[0] is not None
@@ -164,7 +178,6 @@ def _remote_path(base_path: str, file_path: str) -> str:
     return os.path.join(base_path or "/app", file_path)
 
 
-
 def _is_protected_target(file_path: str) -> bool:
     if os.environ.get("PLE_ALLOW_SELF_EDIT") == "1" or os.environ.get("AGI_ALLOW_SELF_EDIT") == "1":
         return False
@@ -175,7 +188,6 @@ def _is_protected_target(file_path: str) -> bool:
         top = rel.parts[0] if rel.parts else ""
         return top not in _ALLOWED_HARNESS_SUBDIRS
     return False
-
 
 def read_file(base_path: str, file_path: str) -> str:
     """
@@ -230,11 +242,15 @@ def read_file(base_path: str, file_path: str) -> str:
         logger.error(error_message)
         return json.dumps({"status": "error", "error_message": f"Failed to read file: {str(e)}"})
 
-def _atomic_write_text(abs_path:Path, content:str) -> str:
-    """write UTF-8 text via same-dir temp file + fsync + os.replace;returns 12-char sha256"""
+
+def _atomic_write_text(abs_path: Path, content: str) -> str:
+    """Atomically write UTF-8 text via same-dir temp file + fsync + os.replace; returns 12-char sha256."""
+    import hashlib
+    import tempfile
+
     abs_path.parent.mkdir(parents=True, exist_ok=True)
     data = content.encode("utf-8")
-    fd, tmp_name = tempfile.mkdtemp(dir=str(abs_path.parent),prefix=f".{abs_path.name}.",suffix=".tmp")
+    fd, tmp_name = tempfile.mkstemp(dir=str(abs_path.parent), prefix=f".{abs_path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as tf:
             tf.write(data)
@@ -252,25 +268,29 @@ def _atomic_write_text(abs_path:Path, content:str) -> str:
         raise
     return hashlib.sha256(data).hexdigest()[:12]
 
+
 def _check_duplicate_candidates(base_path: str, file_path: str, abs_path: Path) -> List[str]:
-    """Detect existing near duplicate files"""
+    """Detect existing near-duplicate files (e.g. calc_v2.py when calc.py exists) to stop recreate loops."""
     if abs_path.exists():
         return []
+    import re as _re
+
     root = Path(base_path).resolve()
     name_low = abs_path.name.lower()
-    stem_norm = re.sub(
-        r"([_-](v\d+|r\d+|copy|final|backup|bak|new|updated|fixed|draft|old|\d+))+$",
+    stem_norm = _re.sub(
+        r"([_-](v\d+|r\d+|rev\d+|copy|final|backup|bak|new|updated|fixed|draft|old|\d+))+$",
         "",
         abs_path.stem.lower(),
     )
-    skip = {".git","__pycache__",".venv","venv","node_modules",".agent_state",".pytest_cache"}
+    skip = {".git", "__pycache__", ".venv", "venv", "node_modules", ".agent_state", ".pytest_cache"}
     hits: List[str] = []
+
     if abs_path.parent.is_dir():
         for sibling in abs_path.parent.iterdir():
-            if not sibling.isfile() or sibling.suffix.lower() != abs_path.suffix.lower():
+            if not sibling.is_file() or sibling.suffix.lower() != abs_path.suffix.lower():
                 continue
-            sib_norm = re.sub(
-                r"([_-](v\d+|r\d+|rev\d+|copy|final|backup|new|updated|fixed|draft|old|\d+))+$",
+            sib_norm = _re.sub(
+                r"([_-](v\d+|r\d+|rev\d+|copy|final|backup|bak|new|updated|fixed|draft|old|\d+))+$",
                 "",
                 sibling.stem.lower(),
             )
@@ -279,6 +299,7 @@ def _check_duplicate_candidates(base_path: str, file_path: str, abs_path: Path) 
                     hits.append(str(sibling.relative_to(root)))
                 except ValueError:
                     hits.append(str(sibling))
+
     if len(hits) < 3 and root.is_dir():
         checked = 0
         for cand in root.rglob(abs_path.name):
@@ -295,7 +316,7 @@ def _check_duplicate_candidates(base_path: str, file_path: str, abs_path: Path) 
                 if rel not in hits:
                     hits.append(rel)
     return hits[:5]
-    
+
 
 def write_file(base_path: str, file_path: str, content: str) -> str:
     """
@@ -314,7 +335,7 @@ def write_file(base_path: str, file_path: str, content: str) -> str:
             "status": "error",
             "error_message": (
                 f"Refusing to overwrite protected harness file '{file_path}'. "
-                "Write task deliverables inside the active working directory, custom_tools/, or .agent_state/."
+                "Write task deliverables to a dedicated deliverable file instead."
             ),
         })
     if _remote_active():
@@ -335,7 +356,7 @@ def write_file(base_path: str, file_path: str, content: str) -> str:
         logger.error(str(e))
         return json.dumps({"status": "error", "error_message": str(e)})
 
-    dup_hits = _check_duplicate_candidates(base_path,file_path,abs_path)
+    dup_hits = _check_duplicate_candidates(base_path, file_path, abs_path)
     try:
         sha12 = _atomic_write_text(abs_path, content)
         result_dict = {
@@ -346,7 +367,7 @@ def write_file(base_path: str, file_path: str, content: str) -> str:
         }
         if dup_hits:
             result_dict["duplicate_warning"] = (
-                f"Similar existing file(s) found: {dup_hits}."
+                f"Similar existing file(s) found: {dup_hits}. "
                 "Prefer patch_file() on the canonical file instead of creating versioned copies."
             )
         logger.debug(f"Successfully wrote to file: {file_path}")
@@ -518,6 +539,7 @@ base_path_str = _resolve_initial_base_path()
 DEFAULT_WORKSPACE = base_path_str
 config_dir_str = str(Path(base_path_str) / "configs")
 system_config_path_str = str(Path(config_dir_str) / "system_config.json")
+
 try:
     if not ensure_base_path_exists(base_path_str):
         raise PermissionError(f"Base path not writable: {base_path_str}")
@@ -537,11 +559,6 @@ system_config_json_str = (
     if Path(system_config_path_str).exists()
     else ""
 )
-
-ensure_base_path_exists(base_path_str)
-os.makedirs(config_dir_str, exist_ok=True)
-
-system_config_json_str = load_config(system_config_path_str)
 system_config = json.loads(system_config_json_str) if system_config_json_str else {}
 
 
@@ -585,83 +602,6 @@ def set_base_path(new_base_path: str) -> str:
         "base_path": base_path_str
     })
 
-
-
-
-# --- Clean LLM-Facing Workspace Wrappers (base_path bound to DEFAULT_WORKSPACE) ---
-
-
-def read_workspace_file(
-    file_path: Annotated[
-        str,
-        Field(
-            min_length=1,
-            description=(
-                "Path to the file to read, relative to the workspace root "
-                "(e.g. 'agent.py' or 'custom_tools/cad_tool.py')."
-            ),
-        ),
-    ],
-) -> str:
-    """Read a file inside the default workspace without requiring `base_path`."""
-    return read_file(DEFAULT_WORKSPACE, file_path)
-
-
-def write_workspace_file(
-    file_path: Annotated[
-        str,
-        Field(
-            min_length=1,
-            description=(
-                "Path to the file to write, relative to the workspace root "
-                "(e.g. 'custom_tools/cad_tool.py')."
-            ),
-        ),
-    ],
-    content: Annotated[
-        str,
-        Field(description="Full text content to write into the file."),
-    ],
-) -> str:
-    """Write content to a file inside the default workspace without requiring `base_path`."""
-    return write_file(DEFAULT_WORKSPACE, file_path, content)
-
-
-def read_workspace_file_slice(
-    file_path: Annotated[
-        str,
-        Field(
-            min_length=1,
-            description="Path to the file to read, relative to the workspace root.",
-        ),
-    ],
-    start_line: Annotated[int, Field(ge=1, description="1-based starting line number.")] = 1,
-    num_lines: Annotated[int, Field(ge=1, le=200, description="Number of lines to read (1-200).")] = 120,
-) -> str:
-    """Read a line-numbered slice of a file inside the default workspace."""
-    return read_file_slice(DEFAULT_WORKSPACE, file_path, start_line=start_line, num_lines=num_lines)
-
-
-def grep_workspace_file(
-    file_path: Annotated[
-        str,
-        Field(
-            min_length=1,
-            description="Path to the file to search, relative to the workspace root.",
-        ),
-    ],
-    query: Annotated[str, Field(min_length=1, description="Case-insensitive search query.")],
-    context_lines: Annotated[int, Field(ge=0, le=20, description="Surrounding context lines (0-20).")] = 2,
-    max_matches: Annotated[int, Field(ge=1, le=100, description="Maximum matches to return (1-100).")] = 40,
-) -> str:
-    """Search a single file inside the default workspace for `query`."""
-    return grep_file(
-        DEFAULT_WORKSPACE,
-        file_path,
-        query,
-        context_lines=context_lines,
-        max_matches=max_matches,
-    )
 
 # --- Existing Tool Implementations (with docstrings) ---
 
@@ -929,6 +869,9 @@ def debug_check(agent_name: str, debug_query: str) -> str:
 
 
 # --- Directory, File, and Shell Functions ---
+
+
+
 def read_workspace_file(
     file_path: Annotated[
         str,
@@ -979,6 +922,7 @@ def grep_workspace_file(
 ) -> str:
     """Search for matching lines inside a workspace file (`DEFAULT_WORKSPACE`)."""
     return grep_file(DEFAULT_WORKSPACE, file_path, query, context_lines=context_lines, max_matches=max_matches)
+
 
 def list_directory_contents(dir_path: str = "", include_hidden: bool = False, recursive: bool = False) -> str:
     """
@@ -3506,7 +3450,7 @@ def patch_file(
         })
 
     try:
-        _atomic_write_text(target,updated)
+        _atomic_write_text(target, updated)
     except Exception as e:
         return json.dumps({"status": "error", "error_message": f"Failed to write patch: {e}"})
 

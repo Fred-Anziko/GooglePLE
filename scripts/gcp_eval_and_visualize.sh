@@ -17,7 +17,7 @@ PLE_DIR="${PLE_DIR:-$(dirname "$REPO_DIR")/ple}"
 PROXY_PORT="${PROXY_PORT:-8080}"
 
 if ! command -v docker >/dev/null 2>&1; then
-  echo "Docker not found. Install Docker Engine first (use a Compute Engine VM)." >&2
+  echo "Docker not found. Install Docker Engine first (Cloud Run does not provide a Docker daemon; use a Compute Engine VM)." >&2
   exit 1
 fi
 
