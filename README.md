@@ -6,9 +6,9 @@ An autonomous, self-evolving multi-agent harness built on **Google ADK Python v2
 
 | File | Responsibility | 
 | ----- | ----- | 
-| `agent.py` | Defines `solverAgent`, `developerAgent` (with peer `AgentTool` links), `managerAgent` (evidence-gated Quality Reviewer), `custom_tools/` hot-loader, workspace-first candidate prompts, and the checkpointed ADK `Workflow` (`root_agent` / `app`). | 
-| `solver_tools.py` | Physical-engineering tools for `solverAgent`: `pint` unit conversion, Python physics/math execution, PDF drawing/annotation/vector inspection, `.docx` + comment extraction, `.xlsx`/`.csv`, CAD `.dxf`, IFC4 clash checking, and deliverable verification. | 
-| `developer_tools.py` | Workspace-sandboxed file I/O (`*_workspace_file` wrappers bound to `DEFAULT_WORKSPACE`), shell/background jobs, testing, linting, profiling, system metrics, HTTP, Git, and PostgreSQL tools. | 
+| `agent.py` | Defines `solverAgent`, `developerAgent` (with peer `AgentTool` links), `managerAgent` (evidence-gated Quality Reviewer), `custom_tools/` hot-loader, `index_project_manifest()` init, `_run_completion_guard()` pre-exit check, read-only `/opt/harness` state fallback, and the checkpointed ADK `Workflow` (`root_agent` / `app`). | 
+| `solver_tools.py` | Physical-engineering tools for `solverAgent`: `index_project_manifest()` (flags revisions/addenda), `pint` unit conversion, Python physics/math execution, PDF drawing/annotation/vector inspection, `.docx` + comment extraction, `.xlsx`/`.csv`, CAD `.dxf`, IFC4 clash checking, and `verify_engineering_deliverable()`. | 
+| `developer_tools.py` | Workspace-sandboxed, Git-free file I/O (`_atomic_write_text()` via `mkstemp`/`fsync`/`os.replace`, duplicate-filename guard, `patch_file()`, `undo_last_patch()`, `*_workspace_file` wrappers), shell/background jobs, testing, linting, profiling, system metrics, HTTP, and PostgreSQL tools. | 
 | `notes_tools.py` | Thread-safe per-agent Markdown notes under `notes/<agent_name>/notes.md` for cross-agent knowledge sharing. | 
 | `agent_evolution.py` | Logs tool/agent telemetry to `.agent_state/agent_telemetry.jsonl` and persists live behavioral rules in `.agent_state/evolution_state.json`. | 
 | `tool_validation.py` | Enforces `Annotated`/`Field`/`Literal` constraints, validates `*_json` payloads, coerces LLM type mismatches, and strips unexpected keyword arguments. | 
@@ -18,6 +18,64 @@ An autonomous, self-evolving multi-agent harness built on **Google ADK Python v2
 | `WRITEUP.md` & `figures/` | Kaggle Stage 1 Writeup (`<= 2,000` words) and 3 required figures (`architecture_diagram.png`, `score_vs_cost.png`, `failure_breakdown.png`). |
 | `scripts/gcp_eval_and_visualize.sh` | One-command GCP Compute Engine runner for `kit check`, `eval/run.py`, `kit artifacts`, and measured figure generation. |
 | `.devcontainer/devcontainer.json` | GitHub Codespaces environment with Python 3.12, Docker-in-Docker, and `uv`. | 
+
+
+## Quick Start: Run on GitHub Actions ($0 Cloud Runner, No Card Needed)
+
+If you don't want to run Docker locally or pay for cloud billing (GCP $300 trial credits issued on or after **November 16, 2026** do **not** cover Gemini API / Vertex AI), run the full pipeline inside GitHub Actions on `ubuntu-latest`:
+
+1. Add two **Repository Secrets** under **Settings → Secrets and variables → Actions**:
+   - `HF_TOKEN`: Hugging Face read token with access to `google/physical-engineerings-last-exam`
+   - `GEMINI_API_KEY`: Google AI Studio **Free tier** key (do **not** link a paid billing account)
+2. Set your **Actions** and **Codespaces** budgets to **$0** under **Settings → Billing & licensing → Budgets and alerts**.
+3. Save `.github/workflows/ple-eval.yml`:
+
+```yaml
+name: GooglePLE Eval
+
+on:
+  workflow_dispatch:
+
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout GooglePLE
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cache PLE dev tasks
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/plebench/tasks
+          key: ple-tasks-a10b6d1b5653
+
+      - name: Run eval and generate figures
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          chmod +x scripts/gcp_eval_and_visualize.sh
+          ./scripts/gcp_eval_and_visualize.sh
+
+      - name: Upload results and figures
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: googleple-results
+          path: |
+            artifacts/
+            figures/*.png
+```
+
+4. Push to `main`, then open **Actions → GooglePLE Eval → Run workflow**.
+5. When it finishes (even if you close your browser), download `googleple-results.zip` from the bottom of the run page.
+
+> **Proxy behavior:** `scripts/gcp_eval_and_visualize.sh` binds the local OpenAI-compatible proxy to `0.0.0.0:8080` (reachable from Docker at `host.docker.internal:8080`), strips the `google-cloud/` prefix for Google AI Studio, and fails over from `gemini-3.8-flash` to `gemini-3.5-flash-lite` on `503`/`429` spikes while keeping `submission.yaml` pinned to `google-cloud/gemini-3.8-flash`.
+
+---
 
 ## Step 1: Prerequisites & Disk Space
 
@@ -407,7 +465,7 @@ uv run python eval/run.py --artifacts ../GooglePLE
 
 ### Submission Steps
 
-1. Generate your 3 figures (`python figures/generate_figures.py` inside `GooglePLE/`) and replace the bracketed placeholders in `WRITEUP.md` with your actual dev scores, cross-model comparison table, and local model/judge setup.
+1. Generate your 3 figures (`python figures/generate_figures.py` inside `GooglePLE/`) and update `WRITEUP.md` (`<= 2,000` words) with your measured dev scores, real failure walkthrough, cross-model comparison table, and local model/judge setup before **January 5, 2027**.
 
 2. Verify `artifacts/` is unpacked (`<= 512 MiB`, `<= 10,000` files, no Git LFS or symlinks) and no `.env` or API keys are tracked.
 
@@ -466,4 +524,12 @@ cat .agent_state/evolution_state.json
 | `zsh: command not found: #` | Interactive `zsh` rejects inline `#` comments. | Paste commands without inline `#` comments. | 
 | `[WARN] files: not committed: notes/...` | Local `harness.py` run created `notes/`. | Keep `notes/`, `workspace/`, and `attempts/` in `.gitignore`. |
 | `chmod: ... Input/output error` during `kit check` | Docker virtual disk full or overlayfs glitch on macOS. | Run `docker builder prune -f`, restart Docker Desktop, and keep `>= 8 GB` free SSD. |
-| `smoke: cancelled (timeout) after 597 s, 0 request(s)` | Local CPU `llama-server` too slow for 6 parallel tool-heavy prompts. | Use the AI Studio/OpenRouter proxy, GitHub Codespaces, or GCP Compute Engine VM. | 
+| `smoke: cancelled (timeout) after 597 s, 0 request(s)` | Local CPU `llama-server` too slow for 6 parallel tool-heavy prompts. | Use the AI Studio/OpenRouter proxy, GitHub Codespaces, or GCP Compute Engine VM. |
+| `HTTP 502: could not connect to host.docker.internal:8080` | Local proxy bound to `127.0.0.1` instead of `0.0.0.0`. | Bind `ThreadingHTTPServer(("0.0.0.0", PORT), H)` in `scripts/gcp_eval_and_visualize.sh`. |
+| `HTTP 503 UNAVAILABLE` on `gemini-3.8-flash` | Temporary AI Studio demand spike (not a billing error). | Keep `submission.yaml` on `google-cloud/gemini-3.8-flash` and let the proxy fail over to `gemini-3.5-flash-lite` (15 s timeout). |
+| `HTTP 404: models/gemini-2.5-flash is no longer available` | Deprecated free-tier model ID on new keys. | Use `gemini-3.5-flash-lite` as the fallback / local test model. |
+| `HTTP 429` on `gemini-3.1-pro-preview` | No free-tier quota for preview Pro models on AI Studio. | Test with `gemini-3.8-flash` / `gemini-3.5-flash-lite` on Free Tier; Google pays for Stage 2 inference. |
+| `GCP $300 credit` does not cover Gemini API / Vertex AI | Accounts created/upgraded on or after Nov 16, 2026 exclude generative AI APIs from the $300 credit. | Use AI Studio Free Tier (no billing linked) or run via GitHub Actions ($0). |
+| `The job was not started because your account is locked due to a billing issue` | GitHub billing address / payment verification incomplete. | Set billing address at `github.com/settings/billing`, set Actions & Codespaces budgets to `$0`, then re-run. |
+| `HTTP 429` during 33,410-file Hugging Face download | Per-IP rate limit on thousands of small files. | Let retries cool down and keep `actions/cache@v4` on `/home/runner/.cache/plebench/tasks` so reruns skip downloading. |
+| `[WARN] files: this clone is shallow` | Default `actions/checkout@v4` depth is `1`. | Add `with: fetch-depth: 0` under `actions/checkout@v4`. |
