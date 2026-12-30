@@ -54,7 +54,7 @@ fi
 
 export TARGET_URL AUTH_KEY MODEL_PREFIX PROXY_PORT
 python3 - << 'EOF' &
-import json, os, urllib.request, urllib.error
+import json, os, time, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 TARGET = os.environ["TARGET_URL"]
@@ -72,25 +72,33 @@ class H(BaseHTTPRequestHandler):
         if m.startswith("google-cloud/"):
             m = m.split("/", 1)[1]
         body["model"] = f"{PREFIX}{m}" if (PREFIX and "/" not in m) else m
-        req = urllib.request.Request(
-            TARGET,
-            data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {KEY}"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=180) as r:
-                data = r.read()
-                self.send_response(r.status)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(data)
-        except urllib.error.HTTPError as e:
-            data = e.read()
-            self.send_response(e.code)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(data)
+        payload = json.dumps(body).encode()
+        last_code, last_data = 503, b'{"error":{"message":"proxy retry exhausted"}}'
+        for attempt in range(4):
+            req = urllib.request.Request(
+                TARGET,
+                data=payload,
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {KEY}"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=180) as r:
+                    data = r.read()
+                    self.send_response(r.status)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+            except urllib.error.HTTPError as e:
+                last_code, last_data = e.code, e.read()
+                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
+                    time.sleep(2 ** (attempt + 1))
+                    continue
+                break
+        self.send_response(last_code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(last_data)
 
 ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 EOF
