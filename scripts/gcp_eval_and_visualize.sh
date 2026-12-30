@@ -71,30 +71,38 @@ class H(BaseHTTPRequestHandler):
         m = body.get("model", "")
         if m.startswith("google-cloud/"):
             m = m.split("/", 1)[1]
-        body["model"] = f"{PREFIX}{m}" if (PREFIX and "/" not in m) else m
-        payload = json.dumps(body).encode()
+        primary_m = f"{PREFIX}{m}" if (PREFIX and "/" not in m) else m
+        fallback_m = os.environ.get("PROXY_FALLBACK_MODEL", "gemini-2.5-flash")
+        if PREFIX and "/" not in fallback_m:
+            fallback_m = f"{PREFIX}{fallback_m}"
+        candidates = [primary_m, fallback_m] if fallback_m != primary_m else [primary_m]
         last_code, last_data = 503, b'{"error":{"message":"proxy retry exhausted"}}'
-        for attempt in range(4):
-            req = urllib.request.Request(
-                TARGET,
-                data=payload,
-                headers={"Content-Type": "application/json", "Authorization": f"Bearer {KEY}"},
-                method="POST",
-            )
-            try:
-                with urllib.request.urlopen(req, timeout=180) as r:
-                    data = r.read()
-                    self.send_response(r.status)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(data)
-                    return
-            except urllib.error.HTTPError as e:
-                last_code, last_data = e.code, e.read()
-                if e.code in (429, 500, 502, 503, 504) and attempt < 3:
-                    time.sleep(2 ** (attempt + 1))
-                    continue
-                break
+        for model_name in candidates:
+            body["model"] = model_name
+            payload = json.dumps(body).encode()
+            for attempt in range(2):
+                req = urllib.request.Request(
+                    TARGET,
+                    data=payload,
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {KEY}"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=60) as r:
+                        data = r.read()
+                        self.send_response(r.status)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+                except urllib.error.HTTPError as e:
+                    last_code, last_data = e.code, e.read()
+                    if e.code in (429, 500, 502, 503, 504) and attempt < 1:
+                        time.sleep(2)
+                        continue
+                    break
+                except Exception:
+                    break
         self.send_response(last_code)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
