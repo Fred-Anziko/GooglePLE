@@ -69,8 +69,9 @@ class H(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(n))
         m = body.get("model", "")
-        if PREFIX and "/" not in m:
-            body["model"] = f"{PREFIX}{m}"
+        if m.startswith("google-cloud/"):
+            m = m.split("/", 1)[1]
+        body["model"] = f"{PREFIX}{m}" if (PREFIX and "/" not in m) else m
         req = urllib.request.Request(
             TARGET,
             data=json.dumps(body).encode(),
@@ -91,12 +92,12 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
 
-ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()
+ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
 EOF
 PROXY_PID=$!
 trap 'kill "$PROXY_PID" >/dev/null 2>&1 || true' EXIT
 
-export MODEL_PROXY_URL="http://127.0.0.1:${PROXY_PORT}/v1"
+export MODEL_PROXY_URL="http://host.docker.internal:${PROXY_PORT}/v1"
 export MODEL_PROXY_KEY="local"
 
 uv run python -m kit check "$REPO_DIR"
