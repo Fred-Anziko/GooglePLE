@@ -80,7 +80,7 @@ class H(BaseHTTPRequestHandler):
         for model_name in candidates:
             body["model"] = model_name
             payload = json.dumps(body).encode()
-            for attempt in range(2):
+            for attempt in range(1):
                 req = urllib.request.Request(
                     TARGET,
                     data=payload,
@@ -88,7 +88,7 @@ class H(BaseHTTPRequestHandler):
                     method="POST",
                 )
                 try:
-                    with urllib.request.urlopen(req, timeout=60) as r:
+                    with urllib.request.urlopen(req, timeout=15) as r:
                         data = r.read()
                         self.send_response(r.status)
                         self.send_header("Content-Type", "application/json")

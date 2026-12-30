@@ -6,12 +6,18 @@ on:
 jobs:
   eval:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 360
     steps:
       - name: Checkout GooglePLE
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Cache PLE dev tasks
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/plebench/tasks
+          key: ple-tasks-a10b6d1b5653
 
       - name: Run eval and generate figures
         env:
