@@ -32,6 +32,9 @@ fi
 
 cd "$PLE_DIR"
 uv sync
+if ! command -v harbor >/dev/null 2>&1; then
+  uv tool install harbor==0.20.0 --with websockets
+fi
 
 if [ -n "${OPENROUTER_API_KEY:-}" ]; then
   TARGET_URL="https://openrouter.ai/api/v1/chat/completions"
@@ -46,7 +49,7 @@ elif [ -n "${GEMINI_API_KEY:-}" ]; then
   MODEL_PREFIX=""
   export JUDGE_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai/"
   export JUDGE_API_KEY="$GEMINI_API_KEY"
-  export JUDGE_MODEL="${JUDGE_MODEL:-gemini-3.1-pro-preview}"
+  export JUDGE_MODEL="${JUDGE_MODEL:-gemini-3.5-flash-lite}"
 else
   echo "Set GEMINI_API_KEY (AI Studio Paid Tier) or OPENROUTER_API_KEY first." >&2
   exit 1
