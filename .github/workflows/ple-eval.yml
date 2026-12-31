@@ -193,3 +193,4 @@ jobs:
           path: |
             artifacts/
             figures/*.png
+            ../ple/runs/**/agent/*
