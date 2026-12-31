@@ -189,6 +189,17 @@ jobs:
             uv run --with matplotlib --with numpy python figures/generate_figures.py --artifacts-dir artifacts || true
           fi
 
+      - name: Print Harbor agent logs
+        if: always()
+        run: |
+          PLE_DIR="$(dirname "$GITHUB_WORKSPACE")/ple"
+          for lf in "$PLE_DIR"/runs/*/attempt*/jobs/dev/*/agent/serve.log "$PLE_DIR"/runs/*/attempt*/jobs/dev/*/agent/google-ple-harness.txt; do
+            if [ -f "$lf" ]; then
+              echo "=== $lf ==="
+              tail -n 100 "$lf"
+            fi
+          done
+
       - name: Upload results and figures
         uses: actions/upload-artifact@v4
         if: always()
