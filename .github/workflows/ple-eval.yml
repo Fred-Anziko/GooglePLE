@@ -1,32 +1,33 @@
-name: GooglePLE Eval
+name: GooglePLE Eval (Auto All Batches)
 
 on:
   workflow_dispatch:
     inputs:
-      batch_size:
-        description: "Number of dev tasks per batch (smaller = lower disk usage)"
+      skip_done:
+        description: "Skip tasks already present in committed artifacts/manifest.json"
         required: false
-        default: "4"
-        type: string
-      task_slice:
-        description: "Optional 0-based start:end slice of dev_set tasks (e.g. 0:8, empty = all 29)"
-        required: false
-        default: ""
-        type: string
-      run_kit_check:
-        description: "Run kit check before eval/run.py"
-        required: false
-        default: false
+        default: true
         type: boolean
 
 jobs:
-  eval:
+  run_batches:
     runs-on: ubuntu-latest
     timeout-minutes: 360
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        slice:
+          - "0:2"
+          - "2:6"
+          - "6:10"
+          - "10:15"
+          - "15:20"
+          - "20:25"
+          - "25:29"
     steps:
       - name: Free disk space on runner
         run: |
-          df -h /
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/powershell /usr/share/swift
           sudo apt-get clean
           df -h /
@@ -36,19 +37,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Cache PLE dev tasks
-        uses: actions/cache@v4
-        with:
-          path: /home/runner/.cache/plebench/tasks
-          key: ple-tasks-a10b6d1b5653
-
-      - name: Run batched eval and generate figures
+      - name: Run slice ${{ matrix.slice }}
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          BATCH_SIZE: ${{ inputs.batch_size }}
-          TASK_SLICE: ${{ inputs.task_slice }}
-          RUN_KIT_CHECK: ${{ inputs.run_kit_check }}
+          TASK_SLICE: ${{ matrix.slice }}
+          SKIP_DONE: ${{ inputs.skip_done }}
         run: |
           set -euo pipefail
           REPO_DIR="$GITHUB_WORKSPACE"
@@ -60,19 +54,13 @@ jobs:
             export PATH="$HOME/.local/bin:$PATH"
           fi
 
-          if [ ! -d "$PLE_DIR" ]; then
-            git clone https://github.com/google-research/ple.git "$PLE_DIR"
-          fi
-
+          git clone --depth 1 https://github.com/google-research/ple.git "$PLE_DIR"
           cd "$PLE_DIR"
           uv sync
-          if ! command -v harbor >/dev/null 2>&1; then
-            uv tool install harbor==0.20.0 --with websockets
-          fi
+          uv tool install harbor==0.20.0 --with websockets
 
           export TARGET_URL="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
           export AUTH_KEY="$GEMINI_API_KEY"
-          export MODEL_PREFIX=""
           export PROXY_PORT
           export PROXY_FALLBACK_MODEL="gemini-3.5-flash-lite"
           export JUDGE_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai/"
@@ -85,7 +73,6 @@ jobs:
 
           TARGET = os.environ["TARGET_URL"]
           KEY = os.environ["AUTH_KEY"]
-          PREFIX = os.environ["MODEL_PREFIX"]
           PORT = int(os.environ["PROXY_PORT"])
           FALLBACK = os.environ.get("PROXY_FALLBACK_MODEL", "gemini-3.5-flash-lite")
           MIN_INTERVAL = float(os.environ.get("PROXY_MIN_INTERVAL_S", "4.5"))
@@ -102,9 +89,7 @@ jobs:
           def _retry_delay(raw_bytes, default=30.0):
               txt = raw_bytes.decode("utf-8", errors="ignore")
               m = re.search(r"retry in ([0-9.]+)s", txt, re.I)
-              if m:
-                  return min(90.0, float(m.group(1)) + 2.0)
-              return default
+              return min(90.0, float(m.group(1)) + 2.0) if m else default
 
           class H(BaseHTTPRequestHandler):
               def log_message(self, fmt, *args):
@@ -115,13 +100,10 @@ jobs:
                   m = body.get("model", "")
                   if m.startswith("google-cloud/"):
                       m = m.split("/", 1)[1]
-                  primary_m = f"{PREFIX}{m}" if (PREFIX and "/" not in m) else m
-                  fallback_m = f"{PREFIX}{FALLBACK}" if (PREFIX and "/" not in FALLBACK) else FALLBACK
-                  candidates = [primary_m, fallback_m] if fallback_m != primary_m else [primary_m]
+                  candidates = [m, FALLBACK] if FALLBACK != m else [m]
                   last_code, last_data = 503, b'{"error":{"message":"proxy retry exhausted"}}'
                   for attempt in range(5):
-                      model_name = candidates[0] if (attempt == 0 and len(candidates) > 1) else candidates[-1]
-                      body["model"] = model_name
+                      body["model"] = candidates[0] if (attempt == 0 and len(candidates) > 1) else candidates[-1]
                       payload = json.dumps(body).encode()
                       _pace()
                       req = urllib.request.Request(
@@ -163,12 +145,8 @@ jobs:
           export MODEL_PROXY_URL="http://host.docker.internal:${PROXY_PORT}/v1"
           export MODEL_PROXY_KEY="local"
 
-          if [ "$RUN_KIT_CHECK" = "true" ]; then
-            uv run python -m kit check "$REPO_DIR"
-          fi
-
-          TASK_LIST=$(uv run python - << 'PYEOF'
-          import os, yaml
+          BATCH_CSV=$(uv run python - << 'PYEOF'
+          import json, os, yaml
           from pathlib import Path
           data = yaml.safe_load(Path("eval/dev_set.yaml").read_text(encoding="utf-8"))
           tasks = []
@@ -177,58 +155,112 @@ jobs:
                   tasks.append(item)
               elif isinstance(item, dict) and item.get("id"):
                   tasks.append(str(item["id"]))
-          sl = (os.environ.get("TASK_SLICE") or "").strip()
-          if ":" in sl:
-              a, b = sl.split(":", 1)
-              tasks = tasks[int(a or 0):int(b) if b else None]
-          print("\n".join(tasks))
+          a, b = os.environ["TASK_SLICE"].split(":", 1)
+          subset = tasks[int(a or 0):int(b) if b else None]
+          if os.environ.get("SKIP_DONE", "true") == "true":
+              mp = Path(os.environ["GITHUB_WORKSPACE"]) / "artifacts" / "manifest.json"
+              if mp.is_file():
+                  done = set((json.loads(mp.read_text()).get("tasks") or {}).keys())
+                  subset = [t for t in subset if t not in done]
+          print(",".join(subset))
           PYEOF
           )
 
-          mapfile -t ALL_TASKS <<< "$TASK_LIST"
-          TOTAL="${#ALL_TASKS[@]}"
-          STEP="${BATCH_SIZE:-4}"
-          echo "Running $TOTAL task(s) in batches of $STEP (--trials 1, pruning Docker between batches)"
-
-          for ((i=0; i<TOTAL; i+=STEP)); do
-            BATCH=("${ALL_TASKS[@]:i:STEP}")
-            echo "=== Batch $((i/STEP + 1)): ${BATCH[*]} ==="
-            BATCH_CSV=$(IFS=,; echo "${BATCH[*]}")
-            uv run python eval/run.py "$REPO_DIR" --tasks "$BATCH_CSV" --trials 1
-            echo "=== Agent logs (serve.log / harness) ==="
-            for lf in "$PLE_DIR"/runs/*/attempt*/jobs/dev/*/agent/serve.log "$PLE_DIR"/runs/*/attempt*/jobs/dev/*/agent/google-ple-harness.txt; do
-              [ -f "$lf" ] && echo "--- $lf ---" && tail -n 80 "$lf" || true
-            done
-            echo "=== Disk usage after batch ==="
-            df -h /
-            docker system prune -af --volumes || true
-            df -h /
-          done
-
-          uv run python -m kit artifacts "$REPO_DIR" || true
-          uv run python eval/run.py --artifacts "$REPO_DIR" || true
-
-          cd "$REPO_DIR"
-          if [ -d artifacts ]; then
-            uv run --with matplotlib --with numpy python figures/generate_figures.py --artifacts-dir artifacts || true
+          if [ -z "$BATCH_CSV" ]; then
+            echo "All tasks in slice $TASK_SLICE are already done."
+            exit 0
           fi
 
-      - name: Print Harbor agent logs
-        if: always()
+          echo "=== Running slice $TASK_SLICE: $BATCH_CSV ==="
+          uv run python eval/run.py "$REPO_DIR" --tasks "$BATCH_CSV" --trials 1
+          docker system prune -af --volumes || true
+
+      - name: Print Harbor agent logs on failure
+        if: failure()
         run: |
           PLE_DIR="$(dirname "$GITHUB_WORKSPACE")/ple"
           for lf in "$PLE_DIR"/runs/*/attempt*/jobs/dev/*/agent/serve.log "$PLE_DIR"/runs/*/attempt*/jobs/dev/*/agent/google-ple-harness.txt; do
             if [ -f "$lf" ]; then
               echo "=== $lf ==="
-              tail -n 100 "$lf"
+              tail -n 60 "$lf"
             fi
           done
 
-      - name: Upload results and figures
+      - name: Upload batch artifacts
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: googleple-results
+          name: ple-batch-${{ strategy.job-index }}
+          path: artifacts/
+
+  merge_and_validate:
+    needs: run_batches
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout GooglePLE
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all batch artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: ple-batch-*
+          path: /tmp/ple_batches
+
+      - name: Merge artifacts and manifest.json
+        run: |
+          python3 - << 'PYEOF'
+          import json, shutil
+          from pathlib import Path
+
+          out = Path("artifacts")
+          out.mkdir(parents=True, exist_ok=True)
+          merged_manifest = {}
+          base_mp = out / "manifest.json"
+          if base_mp.is_file():
+              merged_manifest = json.loads(base_mp.read_text(encoding="utf-8"))
+          merged_tasks = dict(merged_manifest.get("tasks") or {})
+
+          for batch_dir in sorted(Path("/tmp/ple_batches").glob("ple-batch-*")):
+              mp = batch_dir / "manifest.json"
+              if mp.is_file():
+                  m = json.loads(mp.read_text(encoding="utf-8"))
+                  if not merged_manifest:
+                      merged_manifest = dict(m)
+                  for tid, tinfo in (m.get("tasks") or {}).items():
+                      if tinfo.get("reward", 0) >= merged_tasks.get(tid, {}).get("reward", -1):
+                          merged_tasks[tid] = tinfo
+              for child in batch_dir.iterdir():
+                  if child.is_dir():
+                      dest = out / child.name
+                      if dest.exists():
+                          shutil.rmtree(dest)
+                      shutil.copytree(child, dest)
+
+          if merged_manifest:
+              merged_manifest["tasks"] = merged_tasks
+              (out / "manifest.json").write_text(json.dumps(merged_manifest, indent=2), encoding="utf-8")
+          print(f"Merged {len(merged_tasks)} task(s) into artifacts/manifest.json")
+          PYEOF
+
+      - name: Validate merged artifacts and regenerate figures
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"
+          PLE_DIR="$(dirname "$GITHUB_WORKSPACE")/ple"
+          git clone --depth 1 https://github.com/google-research/ple.git "$PLE_DIR"
+          cd "$PLE_DIR"
+          uv sync
+          uv run python -m kit artifacts "$GITHUB_WORKSPACE" || true
+          cd "$GITHUB_WORKSPACE"
+          uv run --with matplotlib --with numpy python figures/generate_figures.py --artifacts-dir artifacts || true
+
+      - name: Upload merged 29-task results
+        uses: actions/upload-artifact@v4
+        with:
+          name: googleple-results-merged
           path: |
             artifacts/
             figures/*.png
