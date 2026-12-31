@@ -2,6 +2,22 @@ name: GooglePLE Eval
 
 on:
   workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "Number of dev tasks per batch (smaller = lower disk usage)"
+        required: false
+        default: "4"
+        type: string
+      task_slice:
+        description: "Optional 0-based start:end slice of dev_set tasks (e.g. 0:8, empty = all 29)"
+        required: false
+        default: ""
+        type: string
+      run_kit_check:
+        description: "Run kit check before eval/run.py"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   eval:
@@ -26,13 +42,147 @@ jobs:
           path: /home/runner/.cache/plebench/tasks
           key: ple-tasks-a10b6d1b5653
 
-      - name: Run eval and generate figures
+      - name: Run batched eval and generate figures
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BATCH_SIZE: ${{ inputs.batch_size }}
+          TASK_SLICE: ${{ inputs.task_slice }}
+          RUN_KIT_CHECK: ${{ inputs.run_kit_check }}
         run: |
-          chmod +x scripts/gcp_eval_and_visualize.sh
-          ./scripts/gcp_eval_and_visualize.sh
+          set -euo pipefail
+          REPO_DIR="$GITHUB_WORKSPACE"
+          PLE_DIR="$(dirname "$REPO_DIR")/ple"
+          PROXY_PORT=8080
+
+          if ! command -v uv >/dev/null 2>&1; then
+            curl -LsSf https://astral.sh/uv/install.sh | sh
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+
+          if [ ! -d "$PLE_DIR" ]; then
+            git clone https://github.com/google-research/ple.git "$PLE_DIR"
+          fi
+
+          cd "$PLE_DIR"
+          uv sync
+          if ! command -v harbor >/dev/null 2>&1; then
+            uv tool install harbor==0.20.0 --with websockets
+          fi
+
+          export TARGET_URL="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+          export AUTH_KEY="$GEMINI_API_KEY"
+          export MODEL_PREFIX=""
+          export PROXY_PORT
+          export PROXY_FALLBACK_MODEL="gemini-3.5-flash-lite"
+          export JUDGE_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai/"
+          export JUDGE_API_KEY="$GEMINI_API_KEY"
+          export JUDGE_MODEL="gemini-3.5-flash-lite"
+
+          python3 - << 'PYEOF' &
+          import json, os, time, urllib.request, urllib.error
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          TARGET = os.environ["TARGET_URL"]
+          KEY = os.environ["AUTH_KEY"]
+          PREFIX = os.environ["MODEL_PREFIX"]
+          PORT = int(os.environ["PROXY_PORT"])
+          FALLBACK = os.environ.get("PROXY_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+
+          class H(BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args):
+                  pass
+              def do_POST(self):
+                  n = int(self.headers.get("Content-Length", 0))
+                  body = json.loads(self.rfile.read(n))
+                  m = body.get("model", "")
+                  if m.startswith("google-cloud/"):
+                      m = m.split("/", 1)[1]
+                  primary_m = f"{PREFIX}{m}" if (PREFIX and "/" not in m) else m
+                  fallback_m = f"{PREFIX}{FALLBACK}" if (PREFIX and "/" not in FALLBACK) else FALLBACK
+                  candidates = [primary_m, fallback_m] if fallback_m != primary_m else [primary_m]
+                  last_code, last_data = 503, b'{"error":{"message":"proxy retry exhausted"}}'
+                  for model_name in candidates:
+                      body["model"] = model_name
+                      payload = json.dumps(body).encode()
+                      req = urllib.request.Request(
+                          TARGET,
+                          data=payload,
+                          headers={"Content-Type": "application/json", "Authorization": f"Bearer {KEY}"},
+                          method="POST",
+                      )
+                      try:
+                          with urllib.request.urlopen(req, timeout=15) as r:
+                              data = r.read()
+                              self.send_response(r.status)
+                              self.send_header("Content-Type", "application/json")
+                              self.end_headers()
+                              self.wfile.write(data)
+                              return
+                      except urllib.error.HTTPError as e:
+                          last_code, last_data = e.code, e.read()
+                          if e.code in (429, 500, 502, 503, 504):
+                              continue
+                          break
+                      except Exception:
+                          continue
+                  self.send_response(last_code)
+                  self.send_header("Content-Type", "application/json")
+                  self.end_headers()
+                  self.wfile.write(last_data)
+
+          ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
+          PYEOF
+          PROXY_PID=$!
+          trap 'kill "$PROXY_PID" >/dev/null 2>&1 || true' EXIT
+
+          export MODEL_PROXY_URL="http://host.docker.internal:${PROXY_PORT}/v1"
+          export MODEL_PROXY_KEY="local"
+
+          if [ "$RUN_KIT_CHECK" = "true" ]; then
+            uv run python -m kit check "$REPO_DIR"
+          fi
+
+          TASK_LIST=$(uv run python - << 'PYEOF'
+          import os, yaml
+          from pathlib import Path
+          data = yaml.safe_load(Path("eval/dev_set.yaml").read_text(encoding="utf-8"))
+          tasks = []
+          for item in (data.get("tasks") if isinstance(data, dict) else data) or []:
+              if isinstance(item, str):
+                  tasks.append(item)
+              elif isinstance(item, dict) and item.get("id"):
+                  tasks.append(str(item["id"]))
+          sl = (os.environ.get("TASK_SLICE") or "").strip()
+          if ":" in sl:
+              a, b = sl.split(":", 1)
+              tasks = tasks[int(a or 0):int(b) if b else None]
+          print("\n".join(tasks))
+          PYEOF
+          )
+
+          mapfile -t ALL_TASKS <<< "$TASK_LIST"
+          TOTAL="${#ALL_TASKS[@]}"
+          STEP="${BATCH_SIZE:-4}"
+          echo "Running $TOTAL task(s) in batches of $STEP (--trials 1, pruning Docker between batches)"
+
+          for ((i=0; i<TOTAL; i+=STEP)); do
+            BATCH=("${ALL_TASKS[@]:i:STEP}")
+            echo "=== Batch $((i/STEP + 1)): ${BATCH[*]} ==="
+            uv run python eval/run.py "$REPO_DIR" --tasks "${BATCH[@]}" --trials 1
+            echo "=== Disk usage after batch ==="
+            df -h /
+            docker system prune -af --volumes || true
+            df -h /
+          done
+
+          uv run python -m kit artifacts "$REPO_DIR" || true
+          uv run python eval/run.py --artifacts "$REPO_DIR" || true
+
+          cd "$REPO_DIR"
+          if [ -d artifacts ]; then
+            uv run --with matplotlib --with numpy python figures/generate_figures.py --artifacts-dir artifacts || true
+          fi
 
       - name: Upload results and figures
         uses: actions/upload-artifact@v4
