@@ -171,6 +171,10 @@ jobs:
             echo "=== Batch $((i/STEP + 1)): ${BATCH[*]} ==="
             BATCH_CSV=$(IFS=,; echo "${BATCH[*]}")
             uv run python eval/run.py "$REPO_DIR" --tasks "$BATCH_CSV" --trials 1
+            echo "=== Agent logs (serve.log / harness) ==="
+            for lf in "$PLE_DIR"/runs/*/attempt*/jobs/dev/*/agent/serve.log "$PLE_DIR"/runs/*/attempt*/jobs/dev/*/agent/google-ple-harness.txt; do
+              [ -f "$lf" ] && echo "--- $lf ---" && tail -n 80 "$lf" || true
+            done
             echo "=== Disk usage after batch ==="
             df -h /
             docker system prune -af --volumes || true
@@ -193,4 +197,3 @@ jobs:
           path: |
             artifacts/
             figures/*.png
-            ../ple/runs/**/agent/*
