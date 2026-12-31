@@ -169,7 +169,8 @@ jobs:
           for ((i=0; i<TOTAL; i+=STEP)); do
             BATCH=("${ALL_TASKS[@]:i:STEP}")
             echo "=== Batch $((i/STEP + 1)): ${BATCH[*]} ==="
-            uv run python eval/run.py "$REPO_DIR" --tasks "${BATCH[@]}" --trials 1
+            BATCH_CSV=$(IFS=,; echo "${BATCH[*]}")
+            uv run python eval/run.py "$REPO_DIR" --tasks "$BATCH_CSV" --trials 1
             echo "=== Disk usage after batch ==="
             df -h /
             docker system prune -af --volumes || true
