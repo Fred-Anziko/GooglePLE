@@ -66,7 +66,7 @@ jobs:
           export AUTH_KEY="$GEMINI_API_KEY"
           export PROXY_PORT
           export PROXY_MODELS="gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-4-hydrogen,gemini-3.8-flash,gemini-3.6-flash,gemini-3-flash,gemini-helium,gemini-2.5-flash-lite"
-          export PROXY_MIN_INTERVAL_S="7.5"
+          export PROXY_MIN_INTERVAL_S="12"
           export JUDGE_BASE_URL="http://127.0.0.1:${PROXY_PORT}/v1"
           export JUDGE_API_KEY="local"
           export JUDGE_MODEL="gemini-3.5-flash-lite"
