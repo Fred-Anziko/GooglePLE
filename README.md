@@ -20,60 +20,21 @@ An autonomous, self-evolving multi-agent harness built on **Google ADK Python v2
 | `.devcontainer/devcontainer.json` | GitHub Codespaces environment with Python 3.12, Docker-in-Docker, and `uv`. | 
 
 
-## Quick Start: Run on GitHub Actions ($0 Cloud Runner, No Card Needed)
+## Quick Start: Run All 29 Dev Tasks on GitHub Actions ($0, Automated)
 
-If you don't want to run Docker locally or pay for cloud billing (GCP $300 trial credits issued on or after **November 16, 2026** do **not** cover Gemini API / Vertex AI), run the full pipeline inside GitHub Actions on `ubuntu-latest`:
+You don't need Docker locally or paid cloud billing (GCP $300 trial credits issued on or after **November 16, 2026** exclude Gemini API / Vertex AI). Use the **7-batch sequential GitHub Actions workflow** (`.github/workflows/ple-eval.yml` / `ple-eval-all.yml`):
 
 1. Add two **Repository Secrets** under **Settings → Secrets and variables → Actions**:
    - `HF_TOKEN`: Hugging Face read token with access to `google/physical-engineerings-last-exam`
    - `GEMINI_API_KEY`: Google AI Studio **Free tier** key (do **not** link a paid billing account)
-2. Set your **Actions** and **Codespaces** budgets to **$0** under **Settings → Billing & licensing → Budgets and alerts**.
-3. Save `.github/workflows/ple-eval.yml`:
+2. Set **Actions** and **Codespaces** budgets to **$0** under **Settings → Billing & licensing → Budgets and alerts**.
+3. Open **Actions → GooglePLE Eval (Auto All Batches) → Run workflow** (leave `skip_done` checked).
 
-```yaml
-name: GooglePLE Eval
-
-on:
-  workflow_dispatch:
-
-jobs:
-  eval:
-    runs-on: ubuntu-latest
-    timeout-minutes: 360
-    steps:
-      - name: Checkout GooglePLE
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Cache PLE dev tasks
-        uses: actions/cache@v4
-        with:
-          path: /home/runner/.cache/plebench/tasks
-          key: ple-tasks-a10b6d1b5653
-
-      - name: Run eval and generate figures
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: |
-          chmod +x scripts/gcp_eval_and_visualize.sh
-          ./scripts/gcp_eval_and_visualize.sh
-
-      - name: Upload results and figures
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: googleple-results
-          path: |
-            artifacts/
-            figures/*.png
-```
-
-4. Push to `main`, then open **Actions → GooglePLE Eval → Run workflow**.
-5. When it finishes (even if you close your browser), download `googleple-results.zip` from the bottom of the run page.
-
-> **Proxy behavior:** `scripts/gcp_eval_and_visualize.sh` binds the local OpenAI-compatible proxy to `0.0.0.0:8080` (reachable from Docker at `host.docker.internal:8080`), strips the `google-cloud/` prefix for Google AI Studio, and fails over from `gemini-3.8-flash` to `gemini-3.5-flash-lite` on `503`/`429` spikes while keeping `submission.yaml` pinned to `google-cloud/gemini-3.8-flash`.
+How the auto-batch runner stays fast, free, and crash-proof:
+- **7 sequential matrix slices (`max-parallel: 1`, `fail-fast: false`)**: `0:2`, `2:6`, `6:10`, `10:15`, `15:20`, `20:25`, `25:29` — every batch gets a **fresh 6-hour timer** and **~114 GB free disk**, downloading only its own 2–5 tasks in seconds instead of all 33,410 files.
+- **Rate-limit-safe proxy (`4.5s` pacer + `429 Retry-After` backoff)**: Binds to `0.0.0.0:8080`, strips `google-cloud/` for AI Studio, fails over from `gemini-3.8-flash` to `gemini-3.5-flash-lite` on `503`, and paces requests under the **15 RPM Free Tier cap**.
+- **Auto-merge & validation (`merge_and_validate`)**: Downloads all `ple-batch-*` artifacts (`if: always()`), merges task folders + `artifacts/manifest.json`, runs `kit artifacts`, regenerates `figures/*.png`, and uploads one **`googleple-results-merged.zip`**.
+- **Verified baseline result:** `fire-test-validation-memo` completed cleanly inside Docker with **`reward: 1.0`** (`CFDME-2025-041_Validation_Memo.docx`, `final_message.md`, `trajectory.json`).
 
 ---
 
@@ -465,7 +426,7 @@ uv run python eval/run.py --artifacts ../GooglePLE
 
 ### Submission Steps
 
-1. Generate your 3 figures (`python figures/generate_figures.py` inside `GooglePLE/`) and update `WRITEUP.md` (`<= 2,000` words) with your measured dev scores, real failure walkthrough, cross-model comparison table, and local model/judge setup before **January 5, 2027**.
+1. Generate your 3 figures (`python figures/generate_figures.py` inside `GooglePLE/`) and update `WRITEUP.md` (`<= 2,000` words, Media Gallery cover image, 40-char commit SHA) with your measured dev scores, real failure walkthrough, cross-model comparison table, and local model/judge setup before **January 5, 2027 (23:59 UTC)**.
 
 2. Verify `artifacts/` is unpacked (`<= 512 MiB`, `<= 10,000` files, no Git LFS or symlinks) and no `.env` or API keys are tracked.
 
@@ -483,6 +444,12 @@ uv run python eval/run.py --artifacts ../GooglePLE
    *(If your repo is private during the competition, install the `ple-submission` GitHub App and make the repo public at competition close.)*
 
 4. On Kaggle (`https://www.kaggle.com/competitions/physical-engineerings-last-exam`), open **Writeups -> New Writeup**, upload a **Media Gallery cover image** plus your 3 figures, attach your GitHub repository URL under **Project Links**, paste the 40-character `git rev-parse HEAD` SHA at the top, document your local model and `JUDGE_MODEL` (if custom), and click **Submit**. *(Un-submitted drafts are not judged; direct submission on `ple-bench.com` is closed.)*
+
+### Competition Snapshot (Updated Dec 2026)
+
+- **Deadline:** January 5, 2027, 23:59 UTC (January 6, 2027, 02:59 GMT+3)
+- **Prizes:** $400,000 total ($250K / $100K / $50K); Top 100 Stage 1 Writeups advance to Stage 2
+- **Stage 2 Evaluation:** 56 hidden test tasks × 3 runs (168 runs), **Claude Opus 5.5** judge, **0.138** minimum mean score on the performance-cost Pareto frontier (**14 Google-sponsored models**, including `gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-helium`, `claude-opus-5-6`, `claude-sonnet-5-6`, `gemini-3.8-flash`)
 
 ### Citation
 
@@ -533,3 +500,8 @@ cat .agent_state/evolution_state.json
 | `The job was not started because your account is locked due to a billing issue` | GitHub billing address / payment verification incomplete. | Set billing address at `github.com/settings/billing`, set Actions & Codespaces budgets to `$0`, then re-run. |
 | `HTTP 429` during 33,410-file Hugging Face download | Per-IP rate limit on thousands of small files. | Let retries cool down and keep `actions/cache@v4` on `/home/runner/.cache/plebench/tasks` so reruns skip downloading. |
 | `[WARN] files: this clone is shallow` | Default `actions/checkout@v4` depth is `1`. | Add `with: fetch-depth: 0` under `actions/checkout@v4`. |
+| `No space left on device` on `ubuntu-latest` during all-29-task run | All 29 Harbor task images fill >114 GB simultaneously. | Run the 7-batch `max-parallel: 1` matrix with `docker system prune -af --volumes` between batches (each batch starts with fresh disk). |
+| `run.py: error: unrecognized arguments: ...` | `--tasks` takes a single comma-separated string, not space-separated args. | Pass `BATCH_CSV=$(IFS=,; echo "${BATCH[*]}")` and `--tasks "$BATCH_CSV"`. |
+| `RateLimitError: 429 ... limit: 15, model: gemini-3.5-flash-lite` | Parallel agent calls burst past AI Studio's 15 RPM Free Tier cap. | Keep the proxy's thread-safe `4.5s` pacer (~13 RPM) and `Retry-After` sleep-and-retry enabled. |
+| `Harbor is not installed` | `eval/run.py` requires Harbor CLI `0.20.0`. | Run `uv tool install harbor==0.20.0 --with websockets` before `eval/run.py`. |
+| `Invalid pattern '../ple/runs/**/agent/*'` in `upload-artifact@v4` | Relative parent paths (`..`) are rejected by `actions/upload-artifact@v4`. | Print the tail of `serve.log` / `google-ple-harness.txt` directly in an `if: failure()` step. |
