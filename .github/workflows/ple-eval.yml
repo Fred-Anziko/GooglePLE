@@ -104,10 +104,9 @@ jobs:
                   m = body.get("model", "")
                   if m.startswith("google-cloud/"):
                       m = m.split("/", 1)[1]
-                  candidates = [m, FALLBACK] if FALLBACK != m else [m]
                   last_code, last_data = 503, b'{"error":{"message":"proxy retry exhausted"}}'
                   for attempt in range(5):
-                      body["model"] = candidates[0] if (attempt == 0 and len(candidates) > 1) else candidates[-1]
+                      body["model"] = FALLBACK
                       payload = json.dumps(body).encode()
                       _pace()
                       req = urllib.request.Request(
