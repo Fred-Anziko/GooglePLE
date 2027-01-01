@@ -301,6 +301,48 @@ def _resolve_target_agents(target_agents: Optional[List[str]]) -> List[str]:
     return resolved
 
 
+def _verify_claimed_output_files(
+    summary_text: str,
+    original_prompt: str = "",
+) -> tuple[list[str], list[str]]:
+    """
+    Compare `output/*` file paths claimed in prose (and explicitly requested in
+    `original_prompt`) against non-empty files on disk in the task container.
+    """
+    combined = "\n".join(p for p in (summary_text, original_prompt) if p)
+    raw_matches = re.findall(r"output/[A-Za-z0-9_.\-/]+\.[A-Za-z0-9]+", combined)
+    claimed = sorted({
+        m.strip().lstrip("./").rstrip(".,;:)")
+        for m in raw_matches
+        if "*" not in m and "..." not in m
+    })
+    if not claimed:
+        return [], []
+    present: list[str] = []
+    missing: list[str] = []
+    try:
+        raw = dev_tools.run_shell_command("find output -maxdepth 4 -type f -size +0c 2>/dev/null || true")
+        if isinstance(raw, dict):
+            parsed = raw
+        elif isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = {"stdout": raw}
+        else:
+            parsed = {}
+        actual_text = str(parsed.get("stdout") or parsed.get("output") or "")
+        actual_files = {line.strip().lstrip("./") for line in actual_text.splitlines() if line.strip()}
+    except Exception:
+        return [], []
+    for path in claimed:
+        if path in actual_files:
+            present.append(path)
+        else:
+            missing.append(path)
+    return present, missing
+
+
 def register_tool(
     module_name: IdentifierStr,
     function_name: IdentifierStr,
@@ -806,7 +848,7 @@ def _clear_run_checkpoint(run_id: str) -> None:
 def _extract_route_payload(raw_input: Any) -> Dict[str, Any]:
     """
     Parse an explicit JSON routing directive from an upstream node's output.
-    Defaults to `'done'` when no explicit route is present.
+    Defaults to `'solver'` (single-agent retry) when no explicit route is present.
     """
     if isinstance(raw_input, dict):
         if "route" in raw_input:
@@ -838,7 +880,7 @@ def _extract_route_payload(raw_input: Any) -> Dict[str, Any]:
                 }
         except json.JSONDecodeError:
             continue
-    return {"route": "parallel", "task": text, "raw": text}
+    return {"route": "solver", "task": text, "raw": text}
 
 
 @node(name="init_run", rerun_on_resume=True)
@@ -1049,9 +1091,24 @@ async def manager_review_step(node_input: Any, ctx: Context):
     summary_text = _format_review_input(node_input)
     ctx.state["last_collab_output"] = node_input
 
+    present_files, missing_files = _verify_claimed_output_files(summary_text, str(ctx.state.get('original_prompt', '')))
+    disk_check_block = ""
+    if present_files or missing_files:
+        disk_check_block = (
+            "\nVerified `output/` files on disk (ground truth from task container):\n"
+            f"- PRESENT: {present_files or 'none'}\n"
+            f"- MISSING (claimed in summary but NOT on disk): {missing_files or 'none'}\n"
+        )
+        if missing_files:
+            disk_check_block += (
+                "HARD RULE: Claimed deliverable(s) are missing. Do NOT return route=\"done\"; "
+                "route to \"developer\" or \"solver\" to generate and verify every missing file.\n"
+            )
+
     review_prompt = (
         f"Original User Goal:\n{ctx.state.get('original_prompt', '')}\n\n"
-        f"Team's Selected Solution (Round {round_num}):\n{summary_text}\n\n"
+        f"Team's Selected Solution (Round {round_num}):\n{summary_text}\n"
+        f"{disk_check_block}\n"
         "The parallel agents have already checked their attempts and selected the strongest one.\n"
         "Verify Goal Achievement, Complete Resolution, and Impact:\n"
         "1. Does the selected solution completely solve the problem and achieve every part of the user's goal with real impact?\n"
@@ -1061,6 +1118,17 @@ async def manager_review_step(node_input: Any, ctx: Context):
         'End with `{"route": "done" | "developer" | "solver" | "parallel", "task": "..."}`.'
     )
     result = await ctx.run_node(managerAgent, node_input=review_prompt)
+
+    # Hard guard: rewrite `result` so collaboration_evaluator & checkpoints both enforce the retry
+    if missing_files and round_num < _MAX_COLLAB_ROUNDS:
+        parsed_review = _extract_route_payload(result)
+        if parsed_review["route"] == "done":
+            override_task = (
+                f"Generate and verify missing or empty output files on disk: {missing_files}. "
+                "Run `ls -lh output/` to confirm every file exists and is non-empty before replying."
+            )
+            logger.warning(f"[guard] Overriding done->developer; missing/empty output files: {missing_files}")
+            result = json.dumps({"route": "developer", "task": override_task})
     ctx.state["last_manager_review"] = result
     _set_step_checkpoint(run_id, step_key, result)
     record_agent_outcome(managerAgent.name, "manager_review_step", "success")

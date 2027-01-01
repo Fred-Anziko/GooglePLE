@@ -31,7 +31,7 @@ jobs:
     steps:
       - name: Free disk space on runner
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/powershell /usr/share/swift
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/powershell /usr/local/share/swift
           sudo apt-get clean
           df -h /
 
@@ -66,6 +66,7 @@ jobs:
           export AUTH_KEY="$GEMINI_API_KEY"
           export PROXY_PORT
           export PROXY_FALLBACK_MODEL="gemini-3.5-flash-lite"
+          export PROXY_MIN_INTERVAL_S="7.5"
           export JUDGE_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai/"
           export JUDGE_API_KEY="$GEMINI_API_KEY"
           export JUDGE_MODEL="gemini-3.5-flash-lite"
@@ -78,7 +79,7 @@ jobs:
           KEY = os.environ["AUTH_KEY"]
           PORT = int(os.environ["PROXY_PORT"])
           FALLBACK = os.environ.get("PROXY_FALLBACK_MODEL", "gemini-3.5-flash-lite")
-          MIN_INTERVAL = float(os.environ.get("PROXY_MIN_INTERVAL_S", "4.5"))
+          MIN_INTERVAL = float(os.environ.get("PROXY_MIN_INTERVAL_S", "7.5"))
           _PACE_LOCK = threading.Lock()
           _LAST_CALL = [0.0]
 
@@ -89,7 +90,7 @@ jobs:
                       time.sleep(wait)
                   _LAST_CALL[0] = time.monotonic()
 
-          def _retry_delay(raw_bytes, default=30.0):
+          def _retry_delay(raw_bytes, default=35.0):
               txt = raw_bytes.decode("utf-8", errors="ignore")
               m = re.search(r"retry in ([0-9.]+)s", txt, re.I)
               return min(90.0, float(m.group(1)) + 2.0) if m else default
@@ -126,7 +127,7 @@ jobs:
                       except urllib.error.HTTPError as e:
                           last_code, last_data = e.code, e.read()
                           if e.code == 429:
-                              time.sleep(_retry_delay(last_data, 30.0))
+                              time.sleep(_retry_delay(last_data, 35.0))
                               continue
                           if e.code in (500, 502, 503, 504):
                               time.sleep(2.0)
@@ -174,8 +175,55 @@ jobs:
             exit 0
           fi
 
-          echo "=== Running slice $TASK_SLICE: $BATCH_CSV ==="
-          uv run python eval/run.py "$REPO_DIR" --tasks "$BATCH_CSV" --trials 1
+          STAGE_DIR="/tmp/ple_batch_stage"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+
+          echo "=== Running slice $TASK_SLICE one task at a time: $BATCH_CSV ==="
+          IFS=',' read -ra TASK_LIST <<< "$BATCH_CSV"
+          for TASK in "${TASK_LIST[@]}"; do
+            echo "=== Starting task: $TASK (timeout 90m) ==="
+            timeout 90m uv run python eval/run.py "$REPO_DIR" --tasks "$TASK" --trials 1 || echo "Task $TASK timed out or exited non-zero"
+            export REPO_DIR STAGE_DIR
+            python3 - << 'PYEOF'
+          import json, os, shutil
+          from pathlib import Path
+
+          art = Path(os.environ["REPO_DIR"]) / "artifacts"
+          stage = Path(os.environ["STAGE_DIR"])
+          if art.is_dir():
+              sm = {}
+              smp = stage / "manifest.json"
+              if smp.is_file():
+                  sm = json.loads(smp.read_text(encoding="utf-8"))
+              stasks = dict(sm.get("tasks") or {})
+
+              amp = art / "manifest.json"
+              if amp.is_file():
+                  am = json.loads(amp.read_text(encoding="utf-8"))
+                  if not sm:
+                      sm = dict(am)
+                  for tid, tinfo in (am.get("tasks") or {}).items():
+                      stasks[tid] = tinfo
+                  sm["tasks"] = stasks
+                  smp.write_text(json.dumps(sm, indent=2), encoding="utf-8")
+
+              for child in art.iterdir():
+                  if child.is_dir():
+                      dest = stage / child.name
+                      if dest.exists():
+                          shutil.rmtree(dest)
+                      shutil.copytree(child, dest)
+
+              print(f"Staged {len(stasks)} task(s) so far: {sorted(stasks.keys())}")
+          PYEOF
+            docker container prune -f || true
+          done
+
+          if [ -d "$STAGE_DIR" ] && [ "$(ls -A "$STAGE_DIR")" ]; then
+            mkdir -p "$REPO_DIR/artifacts"
+            cp -r "$STAGE_DIR"/. "$REPO_DIR/artifacts/"
+          fi
           docker system prune -af --volumes || true
 
       - name: Print Harbor agent logs on failure
@@ -195,6 +243,7 @@ jobs:
         with:
           name: ple-batch-${{ strategy.job-index }}
           path: artifacts/
+          if-no-files-found: warn
 
   merge_and_validate:
     needs: run_batches
