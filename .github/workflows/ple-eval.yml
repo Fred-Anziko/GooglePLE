@@ -65,7 +65,7 @@ jobs:
           export TARGET_URL="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
           export AUTH_KEY="$GEMINI_API_KEY"
           export PROXY_PORT
-          export PROXY_FALLBACK_MODEL="gemini-3.5-flash-lite"
+          export PROXY_MODELS="gemini-3.5-flash-lite,gemini-3.1-flash-lite"
           export PROXY_MIN_INTERVAL_S="7.5"
           export JUDGE_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai/"
           export JUDGE_API_KEY="$GEMINI_API_KEY"
@@ -78,10 +78,12 @@ jobs:
           TARGET = os.environ["TARGET_URL"]
           KEY = os.environ["AUTH_KEY"]
           PORT = int(os.environ["PROXY_PORT"])
-          FALLBACK = os.environ.get("PROXY_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+          MODELS = [m.strip() for m in os.environ.get("PROXY_MODELS", "gemini-3.5-flash-lite,gemini-3.1-flash-lite").split(",") if m.strip()]
           MIN_INTERVAL = float(os.environ.get("PROXY_MIN_INTERVAL_S", "7.5"))
           _PACE_LOCK = threading.Lock()
           _LAST_CALL = [0.0]
+          _EXHAUSTED = set()
+          _EXH_LOCK = threading.Lock()
 
           def _pace():
               with _PACE_LOCK:
@@ -95,18 +97,40 @@ jobs:
               m = re.search(r"retry in ([0-9.]+)s", txt, re.I)
               return min(90.0, float(m.group(1)) + 2.0) if m else default
 
+          def _is_daily_limit(raw_bytes):
+              txt = raw_bytes.decode("utf-8", errors="ignore").lower()
+              return any(k in txt for k in ("perday", "per day", "per_day", "daily"))
+
+          def _pick_model(skip):
+              with _EXH_LOCK:
+                  for cand in MODELS:
+                      if cand not in _EXHAUSTED and cand not in skip:
+                          return cand
+                  for cand in MODELS:
+                      if cand not in skip:
+                          return cand
+              return MODELS[0]
+
+          def _safe_send(handler, code, data):
+              try:
+                  handler.send_response(code)
+                  handler.send_header("Content-Type", "application/json")
+                  handler.end_headers()
+                  handler.wfile.write(data)
+              except (BrokenPipeError, ConnectionResetError):
+                  pass
+
           class H(BaseHTTPRequestHandler):
               def log_message(self, fmt, *args):
                   pass
               def do_POST(self):
                   n = int(self.headers.get("Content-Length", 0))
                   body = json.loads(self.rfile.read(n))
-                  m = body.get("model", "")
-                  if m.startswith("google-cloud/"):
-                      m = m.split("/", 1)[1]
+                  skip = set()
                   last_code, last_data = 503, b'{"error":{"message":"proxy retry exhausted"}}'
-                  for attempt in range(5):
-                      body["model"] = FALLBACK
+                  for _attempt in range(max(6, len(MODELS) * 3)):
+                      chosen = _pick_model(skip)
+                      body["model"] = chosen
                       payload = json.dumps(body).encode()
                       _pace()
                       req = urllib.request.Request(
@@ -116,16 +140,20 @@ jobs:
                           method="POST",
                       )
                       try:
-                          with urllib.request.urlopen(req, timeout=45) as r:
-                              data = r.read()
-                              self.send_response(r.status)
-                              self.send_header("Content-Type", "application/json")
-                              self.end_headers()
-                              self.wfile.write(data)
+                          with urllib.request.urlopen(req, timeout=60) as r:
+                              _safe_send(self, r.status, r.read())
                               return
                       except urllib.error.HTTPError as e:
                           last_code, last_data = e.code, e.read()
                           if e.code == 429:
+                              if _is_daily_limit(last_data):
+                                  with _EXH_LOCK:
+                                      _EXHAUSTED.add(chosen)
+                                  skip.add(chosen)
+                                  print(f"[proxy] Daily quota hit on {chosen}; switching model immediately.", flush=True)
+                                  if len(skip) >= len(MODELS):
+                                      break
+                                  continue
                               time.sleep(_retry_delay(last_data, 35.0))
                               continue
                           if e.code in (500, 502, 503, 504):
@@ -135,10 +163,7 @@ jobs:
                       except Exception:
                           time.sleep(2.0)
                           continue
-                  self.send_response(last_code)
-                  self.send_header("Content-Type", "application/json")
-                  self.end_headers()
-                  self.wfile.write(last_data)
+                  _safe_send(self, last_code, last_data)
 
           ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
           PYEOF
@@ -214,7 +239,8 @@ jobs:
                           shutil.rmtree(dest)
                       shutil.copytree(child, dest)
 
-              print(f"Staged {len(stasks)} task(s) so far: {sorted(stasks.keys())}")
+              summary = [f"{k} (reward={v.get('reward')}, ended={v.get('ended')})" for k, v in sorted(stasks.items())]
+              print(f"Staged {len(stasks)} task(s) so far: {summary}")
           PYEOF
             docker container prune -f || true
           done
