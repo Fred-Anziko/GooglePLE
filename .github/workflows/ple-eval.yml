@@ -1,6 +1,9 @@
 name: GooglePLE Eval (Auto All Batches)
 
 on:
+  schedule:
+    - cron: "5 8 2 1 *"
+    - cron: "5 8 3 1 *"
   workflow_dispatch:
     inputs:
       skip_done:
@@ -45,7 +48,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TASK_SLICE: ${{ matrix.slice }}
-          SKIP_DONE: ${{ inputs.skip_done }}
+          SKIP_DONE: ${{ inputs.skip_done || 'true' }}
         run: |
           set -euo pipefail
           REPO_DIR="$GITHUB_WORKSPACE"
@@ -79,7 +82,7 @@ jobs:
           KEY = os.environ["AUTH_KEY"]
           PORT = int(os.environ["PROXY_PORT"])
           MODELS = [m.strip() for m in os.environ.get("PROXY_MODELS", "gemini-3.5-flash-lite,gemini-3.1-flash-lite").split(",") if m.strip()]
-          MIN_INTERVAL = float(os.environ.get("PROXY_MIN_INTERVAL_S", "7.5"))
+          MIN_INTERVAL = float(os.environ.get("PROXY_MIN_INTERVAL_S", "12"))
           _PACE_LOCK = threading.Lock()
           _LAST_CALL = [0.0]
           _EXHAUSTED = set()
@@ -274,6 +277,8 @@ jobs:
     needs: run_batches
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout GooglePLE
         uses: actions/checkout@v4
@@ -341,3 +346,17 @@ jobs:
           path: |
             artifacts/
             figures/*.png
+
+      - name: Commit and push merged artifacts
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add artifacts figures/*.png 2>/dev/null || git add artifacts
+          if git diff --cached --quiet; then
+            echo "No new artifact changes to commit."
+            exit 0
+          fi
+          git commit -m "chore: auto-commit merged PLE dev artifacts"
+          git pull --rebase origin "${GITHUB_REF_NAME:-main}" || true
+          git push origin "HEAD:${GITHUB_REF_NAME:-main}"
