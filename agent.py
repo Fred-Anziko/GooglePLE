@@ -640,6 +640,7 @@ SOLVER_TOOLS: List[Callable[..., Any]] = wrap_tools([
     taskbridge_adapter.mcp_call_tool,
     solver_tools.run_engineering_python,
     solver_tools.inspect_pdf_drawing,
+    solver_tools.inspect_image_sheet,
     solver_tools.inspect_docx_document,
     solver_tools.inspect_spreadsheet,
     solver_tools.inspect_dxf_geometry,
@@ -701,7 +702,7 @@ solverAgent = Agent(
         "engineering tasks across messy multi-file project folders. Always:\n"
         "1. Inventory the project folder (`list_directory_contents`, `search_files`) and read "
         "drawings, specs, spreadsheets, DOCX, DXF, and IFC4 models (`inspect_pdf_drawing`, "
-        "`inspect_docx_document`, `inspect_spreadsheet`, `inspect_dxf_geometry`, `check_ifc_model`) before computing.\n"
+        "`inspect_docx_document`, `inspect_spreadsheet`, `inspect_dxf_geometry`, `check_ifc_model`, and `inspect_image_sheet` for every PNG/JPEG/WEBP drawing sheet — NEVER count pixels with numpy/zlib to read a drawing) before computing.\n"
         "2. Enforce strict unit consistency using `convert_units` and verify all numerical "
         "calculations with `run_engineering_python` rather than mental math.\n"
         "3. Run `check_ifc_model` and `verify_engineering_deliverable` before finishing.\n"

@@ -845,3 +845,138 @@ def index_project_manifest(
         category_counts=counts,
         possible_revisions=revisions[:20],
     )
+
+
+def inspect_image_sheet(
+    file_path: str,
+    question: str = "",
+) -> str:
+    """
+    Visually read an engineering drawing sheet or image (PNG, JPEG, WEBP, GIF)
+    using the active multimodal LLM endpoint via `image_url` data URI.
+    Use this for raster drawing sets (e.g. `A-101.png`, `A-301.png`, `M-101.png`)
+    instead of counting pixels with `numpy`/`zlib`/`PIL`.
+    """
+    import base64
+    import urllib.error
+    import urllib.request
+
+    mime_map = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }
+    ext = Path(str(file_path or "")).suffix.lower()
+    mime = mime_map.get(ext, "image/png")
+    if ext and ext not in mime_map:
+        return _err(
+            f"Unsupported image extension '{ext}' for inspect_image_sheet. "
+            f"Supported: {sorted(mime_map.keys())}"
+        )
+
+    try:
+        with _resolve_readable_path(file_path) as local_path:
+            if not local_path.is_file():
+                return _err(f"Image file not found: {file_path}")
+            raw_bytes = local_path.read_bytes()
+    except Exception as exc:
+        return _err(f"Could not read image '{file_path}': {exc}")
+
+    if not raw_bytes:
+        return _err(f"Image file is empty: {file_path}")
+    if len(raw_bytes) > 15 * 1024 * 1024:
+        return _err(f"Image too large ({len(raw_bytes)} bytes > 15 MiB limit): {file_path}")
+
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    api_base = (
+        os.environ.get("GEM_DEV_ADK_API_BASE")
+        or os.environ.get("OPENAI_BASE_URL")
+        or os.environ.get("MODEL_BASE_URL")
+        or os.environ.get("GOOGLE_GEMINI_BASE_URL")
+        or os.environ.get("ANTHROPIC_BASE_URL")
+        or "http://127.0.0.1:8080/v1"
+    ).rstrip("/")
+    endpoint = api_base if api_base.endswith("/chat/completions") else f"{api_base}/chat/completions"
+    api_key = (
+        os.environ.get("GEM_DEV_ADK_API_KEY")
+        or os.environ.get("OPENAI_API_KEY")
+        or os.environ.get("MODEL_API_KEY")
+        or os.environ.get("GEMINI_API_KEY")
+        or os.environ.get("GOOGLE_API_KEY")
+        or os.environ.get("ANTHROPIC_API_KEY")
+        or "local"
+    )
+    raw_model = (
+        os.environ.get("GEM_DEV_ADK_MODEL")
+        or os.environ.get("MODEL_NAME")
+        or os.environ.get("PLE_MODEL_API")
+        or os.environ.get("MODEL_API")
+        or "gemini-3.5-flash-lite"
+    )
+    for prefix in ("openai/", "google-cloud/", "gemini/", "anthropic/"):
+        if raw_model.startswith(prefix):
+            raw_model = raw_model[len(prefix):]
+            break
+
+    default_prompt = (
+        "Read this engineering drawing sheet carefully and extract all concrete technical details "
+        "verbatim with units: sheet number/title, room dimensions, structural grid spacing and offsets, "
+        "elevations/heights, equipment/cabinet counts and schedule tables, MEP routes/clearances/sizes, "
+        "sprinkler/column coordinates, callouts, and notes. Do not guess missing values; explicitly mark "
+        "anything unreadable."
+    )
+    user_prompt = (question or "").strip() or default_prompt
+
+    payload = {
+        "model": raw_model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                ],
+            }
+        ],
+        "temperature": 0.0,
+    }
+    req = urllib.request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            body = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:500]
+        return _err(f"Vision endpoint returned HTTP {exc.code}: {err_body}", model=raw_model, endpoint=endpoint)
+    except Exception as exc:
+        return _err(f"Vision request failed for '{file_path}': {exc}", model=raw_model, endpoint=endpoint)
+
+    choices = body.get("choices") or []
+    analysis = ""
+    if choices:
+        msg = choices[0].get("message") or {}
+        content = msg.get("content")
+        if isinstance(content, list):
+            analysis = "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict)).strip()
+        else:
+            analysis = str(content or "").strip()
+    if not analysis:
+        return _err("Vision endpoint returned an empty response.", model=raw_model, file_path=file_path)
+
+    return _ok(
+        f"Inspected image sheet '{file_path}'.",
+        file_path=file_path,
+        model=raw_model,
+        mime_type=mime,
+        bytes=len(raw_bytes),
+        analysis=analysis,
+    )
