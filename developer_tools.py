@@ -188,6 +188,22 @@ def _is_protected_target(file_path: str) -> bool:
         top = rel.parts[0] if rel.parts else ""
         return top not in _ALLOWED_HARNESS_SUBDIRS
     return False
+_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+
+
+def _binary_image_guard_response(file_path: str) -> str | None:
+    """Return a structured error JSON if file_path points to a binary raster image."""
+    suffix = Path(file_path).suffix.lower()
+    if suffix in _IMAGE_EXTENSIONS:
+        return json.dumps({
+            "status": "error",
+            "file_path": file_path,
+            "error_message": (
+                f"Binary image file ({suffix}): cannot read '{file_path}' as UTF-8 text. "
+                f"Call `inspect_image_sheet(file_path={file_path!r}, question='...')` to inspect this drawing visually."
+            ),
+        })
+    return None
 
 def read_file(base_path: str, file_path: str) -> str:
     """
@@ -200,6 +216,8 @@ def read_file(base_path: str, file_path: str) -> str:
     Returns:
         str: JSON string with status, message, file_content, and file_path (or error_message).
     """
+    if guard := _binary_image_guard_response(file_path):
+        return guard
     if _remote_active():
         target = _remote_path(base_path, file_path)
         try:
@@ -612,6 +630,8 @@ def read_file_slice(
     Read a line-numbered slice of a file (capped at 200 lines per call) to keep
     agent context small and fast.
     """
+    if guard := _binary_image_guard_response(file_path):
+        return guard
     try:
         abs_path = Path(get_absolute_path(base_path, file_path))
     except ValueError as e:
