@@ -1,8 +1,8 @@
 """
 Fully Autonomous Collaborative Multi-Agent Team for GooglePLE (ADK Python v2.0.0).
 Architecture:
-- Specialists (`developerAgent`, `solverAgent`) receive the raw prompt directly in parallel
-  via `init_run` and collaborate peer-to-peer via `AgentTool` and `notes.md`.
+- `solverAgent` leads every task first via `init_run` -> `solver_step`; `developerAgent`
+  runs on-demand (via `AgentTool`, struggle telemetry, or reviewer routing), collaborating via `notes.md`.
 - `managerAgent` acts strictly as post-execution Quality Reviewer & Completeness Verifier
   in `manager_review_step` (no upfront planning, no AgentTool).
 - `evolution_step` diagnoses failures and routes back to `collaboration_router` to retry.
@@ -24,6 +24,7 @@ Architecture:
 
 from datetime import datetime, timezone
 import tempfile
+import threading
 import hashlib
 import importlib.util
 import inspect
@@ -437,6 +438,7 @@ def register_command_tool(
         workspace_str = str(Path(DEFAULT_WORKSPACE).resolve())
         wrapper_code = (
             f'"""Auto-generated command tool wrapper for `{clean_name}`."""\n\n'
+            "import shlex\n"
             "import subprocess\n"
             "from typing import Any, Dict\n\n"
             f"_BASE_COMMAND = {command!r}\n"
@@ -444,11 +446,11 @@ def register_command_tool(
             f"_DEFAULT_TIMEOUT = {int(timeout_seconds)}\n\n\n"
             f"def {clean_name}(args: str = '') -> Dict[str, Any]:\n"
             f"    {description!r}\n"
-            "    full_cmd = f'{_BASE_COMMAND} {args}'.strip() if args else _BASE_COMMAND\n"
             "    try:\n"
+            "        cmd_parts = shlex.split(_BASE_COMMAND) + (shlex.split(args) if args else [])\n"
             "        proc = subprocess.run(\n"
-            "            full_cmd,\n"
-            "            shell=True,\n"
+            "            cmd_parts,\n"
+            "            shell=False,\n"
             "            cwd=_WORKSPACE_DIR,\n"
             "            capture_output=True,\n"
             "            text=True,\n"
@@ -705,8 +707,9 @@ solverAgent = Agent(
         "`inspect_docx_document`, `inspect_spreadsheet`, `inspect_dxf_geometry`, `check_ifc_model`, and `inspect_image_sheet` for every PNG/JPEG/WEBP drawing sheet — NEVER count pixels with numpy/zlib to read a drawing) before computing.\n"
         "2. Enforce strict unit consistency using `convert_units` and verify all numerical "
         "calculations with `run_engineering_python` rather than mental math.\n"
-        "3. Run `check_ifc_model` and `verify_engineering_deliverable` before finishing.\n"
-        "4. Record verified findings in `notes.md`; only call `developerAgent` via `AgentTool` "
+        "3. Prefer `ifcopenshell.api.run(\"root.create_entity\", ...)` / `unit.assign_unit` instead of guessing raw entity attributes (avoids `_IfcProject`, `IfcPerson.Id`, and `IfcProject.UnitAssignment` errors).\n"
+        "4. Run `check_ifc_model` and `verify_engineering_deliverable` before finishing.\n"
+        "5. Record verified findings in `notes.md`; only call `developerAgent` via `AgentTool` "
         "if you need a custom parser/solver built. Examples: `read_workspace_file(file_path=\"spec.txt\")`, "
         "`write_workspace_file(file_path=\"output/report.md\", content=\"...\")`."
         "5. Prefer `ifcopenshell.api.run(\"root.create_entity\", ...)` / `unit.assign_unit` instead of guessing raw entity attributes (avoids `_IfcProject`, `IfcPerson.Id`, and `IfcProject.UnitAssignment` errors).\n"
@@ -819,11 +822,28 @@ def _load_checkpoints() -> Dict[str, Any]:
     return {}
 
 
+_CHECKPOINT_LOCK = threading.Lock()
+
+
 def _save_checkpoints(data: Dict[str, Any]) -> None:
+    payload = json.dumps(data, indent=2, default=str)
+    tmp_path: Optional[str] = None
     try:
-        _CHECKPOINT_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _CHECKPOINT_FILE.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+        with _CHECKPOINT_LOCK:
+            _CHECKPOINT_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".ckpt_", suffix=".tmp", dir=str(_CHECKPOINT_FILE.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+                tmp_file.write(payload)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, _CHECKPOINT_FILE)
+            tmp_path = None
     except Exception as exc:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         logger.warning(f"Could not persist workflow checkpoints: {exc}")
 
 
@@ -905,6 +925,7 @@ def init_run(node_input: Any, ctx: Context) -> str:
         ctx.state["run_id"] = _resolve_run_id(ctx, raw_prompt, turn_idx)
         ctx.state["failed_steps"] = []
         ctx.state["evolution_count"] = 0
+        ctx.state["_baseline_telemetry_errors"] = _current_telemetry_error_count()
         try:
             manifest_res = json.loads(solver_tools.index_project_manifest(output_path=str(STATE_DIR / "project_manifest.json")))
             ctx.state["project_manifest_path"] = manifest_res.get("manifest_path", "")
@@ -1162,23 +1183,31 @@ async def collaboration_router(node_input: Any, ctx: Context):
     yield Event(route=route, data=task)
 
 
+def _current_telemetry_error_count() -> int:
+    """Return the current cumulative count of error telemetry entries."""
+    try:
+        tel_raw = inspect_agent_telemetry(status_filter="error")
+        tel = json.loads(tel_raw) if isinstance(tel_raw, str) else {}
+        entries = tel.get("entries") or tel.get("events") or []
+        return len(entries)
+    except Exception:
+        return 0
+
+
 def _detect_struggle_signals(ctx: Context) -> Dict[str, Any]:
-    """Zero-token deterministic check for repeated tool errors or failed/stalled background jobs."""
+    """Zero-token deterministic check for repeated per-task tool errors or failed/stalled background jobs."""
     signals: Dict[str, Any] = {"has_struggle": False, "error_count": 0, "job_alerts": []}
     if ctx.state.get("failed_steps"):
         signals["has_struggle"] = True
     last_out = str(ctx.state.get("last_collab_output", ""))
     if '"status": "error"' in last_out:
         signals["has_struggle"] = True
-    try:
-        tel_raw = inspect_agent_telemetry(status_filter="error")
-        tel = json.loads(tel_raw) if isinstance(tel_raw, str) else {}
-        entries = tel.get("entries") or tel.get("events") or []
-        signals["error_count"] = len(entries)
-        if len(entries) >= 2:
-            signals["has_struggle"] = True
-    except Exception:
-        pass
+    baseline_errors = int(ctx.state.get("_baseline_telemetry_errors", 0))
+    current_errors = _current_telemetry_error_count()
+    new_errors = max(0, current_errors - baseline_errors)
+    signals["error_count"] = new_errors
+    if new_errors >= 2:
+        signals["has_struggle"] = True
     try:
         alert_raw = dev_tools.consume_job_alerts(max_items=10)
         alert_data = json.loads(alert_raw) if isinstance(alert_raw, str) else {}

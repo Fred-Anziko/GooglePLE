@@ -1,6 +1,6 @@
 # GooglePLE: Complete Setup, Docker, Evaluation & Submission Guide
 
-An autonomous, self-evolving multi-agent harness built on **Google ADK Python v2.0.0** (`google.adk`) and **LiteLLM** for **Physical-Engineering's Last Exam (PLE)**. It pairs parallel specialist agents (`solverAgent` and `developerAgent`) with an evidence-gated Goal & Impact Reviewer (`managerAgent`), strict tool argument coercion, live telemetry, and runtime tool/behavior evolution.
+An autonomous, self-evolving multi-agent harness built on **Google ADK Python v2.0.0** (`google.adk`) and **LiteLLM** for **Physical-Engineering's Last Exam (PLE)**. It runs `solverAgent` first (`init_run` -> `solver_step`) with `developerAgent` invoked on-demand (peer `AgentTool`, struggle telemetry, or reviewer routing), paired with an evidence-gated Goal & Impact Reviewer (`managerAgent`), strict tool argument coercion, live telemetry, and runtime tool/behavior evolution.
 
 ## Architecture Overview
 
@@ -35,15 +35,15 @@ You don't need Docker locally or paid cloud billing (GCP \$300 trial credits iss
 
 How the auto-batch runner stays fast, free, and crash-proof:
 
-* **10 sequential 3-task slices (`max-parallel: 1`, `fail-fast: false`)**: `0:3`, `3:6`, `6:9`, `9:12`, `12:15`, `15:18`, `18:21`, `21:24`, `24:27`, `27:29` — every batch gets a **fresh 6-hour timer** and **~114 GB free disk**, downloading only its own 2–3 tasks instead of all 33,410 files.
+* **10 sequential 3-task slices (`max-parallel: 1`, `fail-fast: false`)**: `0:3`, `3:6`, `6:9`, `9:12`, `12:15`, `15:18`, `18:21`, `21:24`, `24:27`, `27:29` — every batch gets a **fresh 6-hour timer** and **\~114 GB free disk**, downloading only its own 2–3 tasks instead of all 33,410 files.
 
 * **Per-task loop with `timeout 90m` + immediate staging**: Calls `eval/run.py "$REPO_DIR" --tasks "$TASK" --trials 1` **one task at a time** (log prints `attempt 1: 1 task(s), 1 at a time`) and stages each finished task into `artifacts/` before moving on. One slow task or `429` stall never wipes out earlier tasks in the slice.
 
-* **Rate-limit-safe proxy (`7.5s` pacer + `429 Retry-After` backoff)**: Binds to `0.0.0.0:8080`, strips `google-cloud/` for AI Studio, fails over from `gemini-3.8-flash` to `gemini-3.5-flash-lite` on `503`, and paces calls at ~8 RPM to stay under both the **15 RPM** and **250K input TPM** Free Tier caps. Note: AI Studio Free Tier caps `gemini-3.5-flash-lite` at **500 RPD** (resets `00:00 PT` / `11:00 AM GMT+3`), so plan ~3–4 daily waves if staying on one free model.
+* **Rate-limit-safe proxy (`7.5s` pacer + `429 Retry-After` backoff)**: Binds to `0.0.0.0:8080`, strips `google-cloud/` for AI Studio, fails over from `gemini-3.8-flash` to `gemini-3.5-flash-lite` on `503`, and paces calls at \~8 RPM to stay under both the **15 RPM** and **250K input TPM** Free Tier caps. Note: AI Studio Free Tier caps `gemini-3.5-flash-lite` at **500 RPD** (resets `00:00 PT` / `11:00 AM GMT+3`), so plan \~3–4 daily waves if staying on one free model.
 
 * **Auto-merge & validation (`merge_and_validate`)**: Downloads all `ple-batch-*` artifacts (`if: always()`), merges task folders + `artifacts/manifest.json`, runs `kit artifacts`, regenerates `figures/*.png`, and uploads one **`googleple-results-merged.zip`**.
 
-* **Verified baseline (`0:2`, ~35 min total):** `fire-test-validation-memo` scored **`reward: 1.0`** (`CFDME-2025-041_Validation_Memo.docx`, reproduced across 2 runs); `data-hall-mep-routing` scored **`reward: 0.0`** (claimed `output/model.ifc` and `output/reconciliation.json` were missing on disk — fixed by `_verify_claimed_output_files()` in `agent.py`).
+* **Verified baseline (`0:2`, \~35 min total):** `fire-test-validation-memo` scored **`reward: 1.0`** (`CFDME-2025-041_Validation_Memo.docx`, reproduced across 2 runs); `data-hall-mep-routing` scored **`reward: 0.0`** (claimed `output/model.ifc` and `output/reconciliation.json` were missing on disk — fixed by `_verify_claimed_output_files()` in `agent.py`).
 
 ## Step 1: Prerequisites & Disk Space
 
@@ -68,6 +68,7 @@ pip install --upgrade pip
 pip install -r requirements.txt
 
 
+
 ```
 
 ### Key Environment Variables
@@ -78,9 +79,9 @@ pip install -r requirements.txt
 | `GEM_DEV_ADK_MODEL` | `openai/gemma4-local` | LiteLLM model ID (e.g., `openai/gemini-3.5-flash-lite` or `openai/gemma-4`). | 
 | `GEM_DEV_ADK_API_BASE` | `MODEL_BASE_URL` / `OPENAI_BASE_URL` / `GOOGLE_GEMINI_BASE_URL` / `ANTHROPIC_BASE_URL` / `http://127.0.0.1:8080/v1` | Inference endpoint URL. | 
 | `GEM_DEV_ADK_API_KEY` | `OPENAI_API_KEY` / `MODEL_API_KEY` / `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `ANTHROPIC_API_KEY` / `local` | API key passed to `LiteLlm`. | 
-| `GEM_DEV_PARALLEL_CANDIDATES` | `3` | Parallel attempts per specialist round (set `1` on Free Tier 5-RPM APIs or single-slot local servers). | 
+| `GEM_DEV_PARALLEL_CANDIDATES` | `1` | Parallel attempts per specialist round (defaults to `1` for Free Tier RPM safety; set `3` for paid/multi-slot endpoints). | 
 | `PLE_MODEL_API` | *(unset)* | Sponsored `google-cloud/<id>` override passed to `harness.py` / `serve.py`. | 
-| `PLE_MAX_COLLAB_ROUNDS` | `6` | Maximum specialist + reviewer rounds per task. | 
+| `PLE_MAX_COLLAB_ROUNDS` | `5` | Maximum specialist + reviewer rounds per task. | 
 | `PLE_MAX_EVOLUTION_PASSES` | `2` | Maximum `evolution_step` self-healing passes per task. | 
 | `HF_TOKEN` | *(unset)* | Hugging Face read token for the gated PLE dev dataset. | 
 | `PORT` | `8080` | Port for `serve.py` WebSocket server. | 
@@ -97,6 +98,7 @@ List available model IDs on your key first:
 curl -s "https://generativelanguage.googleapis.com/v1beta/models?key=$GEMINI_API_KEY" | grep -E '"name":'
 
 
+
 ```
 
 Export your key and model (without inline `#` comments in `zsh`):
@@ -108,6 +110,7 @@ export GEM_DEV_ADK_API_KEY="$GEMINI_API_KEY"
 export GEM_DEV_ADK_API_BASE="https://generativelanguage.googleapis.com/v1beta/openai/"
 export GEM_DEV_ADK_MODEL="openai/gemini-3.5-flash-lite"
 export GEM_DEV_PARALLEL_CANDIDATES=1
+
 
 
 ```
@@ -130,6 +133,7 @@ Start `llama-server` in a separate terminal *(if `dyld` reports `@rpath/libllama
   --metrics
 
 
+
 ```
 
 Check `curl -s http://127.0.0.1:8080/v1/models`, then export:
@@ -142,6 +146,7 @@ export GEM_DEV_ADK_MODEL="openai/gemma-4"
 export GEM_DEV_PARALLEL_CANDIDATES=1
 
 
+
 ```
 
 ### Launch
@@ -152,6 +157,7 @@ python harness.py \
   --prompt "Verify unit conversion and inspect the workspace."
 
 
+
 ```
 
 Or launch the ADK Web UI / CLI:
@@ -159,6 +165,7 @@ Or launch the ADK Web UI / CLI:
 ```
 .venv/bin/adk web --port 8005
 .venv/bin/adk run .
+
 
 
 ```
@@ -194,6 +201,7 @@ newgrp docker
 docker info
 
 
+
 ```
 
 #### macOS 13+ (Apple Silicon or Intel)
@@ -203,6 +211,7 @@ Download and install **Docker Desktop** from `https://www.docker.com/products/do
 ```
 open -a Docker
 docker info
+
 
 
 ```
@@ -221,6 +230,7 @@ rm -f ~/Downloads/Docker-4.24.0.dmg
 open -a Docker
 
 
+
 ```
 
 *(Disable "Automatically check for updates" in Docker Desktop Settings so it stays on the macOS 12-compatible version.)*
@@ -232,6 +242,7 @@ df -h /
 brew cleanup --prune=all
 rm -rf ~/Library/Caches/Homebrew ~/Library/Logs/Homebrew
 docker system prune -af
+
 
 
 ```
@@ -249,6 +260,7 @@ If your laptop is low on disk space or local CPU inference is too slow for `smok
    cd ../ple
    uv sync
    docker info
+   
    
    ```
 
@@ -291,6 +303,7 @@ If your laptop is low on disk space or local CPU inference is too slow for `smok
    ThreadingHTTPServer(("127.0.0.1", 8080), H).serve_forever()
    EOF
    
+   
    ```
 
 4. Export your Hugging Face token, AI Studio frontier judge, and local forwarder, then run `kit check`, `eval/run.py`, `kit artifacts`, and `figures/generate_figures.py`:
@@ -313,6 +326,7 @@ If your laptop is low on disk space or local CPU inference is too slow for `smok
    git add -A && git commit -m "Add dev artifacts and writeup figures" && git push
    git rev-parse HEAD
    
+   
    ```
 
 5. After pushing to GitHub, **delete** the Codespace in GitHub's Codespaces UI so cached Docker images don't consume your free monthly storage quota.
@@ -330,6 +344,7 @@ Because `kit check` and `eval/run.py` require a real Docker daemon, use a tempor
    
    gcloud compute ssh ple-eval --zone=us-central1-a
    
+   
    ```
 
 3. **Upload `GooglePLE` to the VM** (choose either GitHub or direct `gcloud compute scp`):
@@ -343,6 +358,7 @@ Because `kit check` and `eval/run.py` require a real Docker daemon, use a tempor
      git archive --format=tar.gz -o /tmp/GooglePLE.tar.gz HEAD
      gcloud compute scp /tmp/GooglePLE.tar.gz ple-eval:~/ --zone=us-central1-a
      
+     
      ```
 
      Then inside the VM unpack and initialize git:
@@ -350,6 +366,7 @@ Because `kit check` and `eval/run.py` require a real Docker daemon, use a tempor
      ```
      mkdir -p ~/GooglePLE && tar -xzf ~/GooglePLE.tar.gz -C ~/GooglePLE
      cd ~/GooglePLE && git init && git add -A && git commit -m "Sync from Mac"
+     
      
      ```
 
@@ -364,6 +381,7 @@ Because `kit check` and `eval/run.py` require a real Docker daemon, use a tempor
    export GEMINI_API_KEY="your_paid_ai_studio_key"
    ./scripts/gcp_eval_and_visualize.sh
    
+   
    ```
 
 5. Update `WRITEUP.md` with your measured `artifacts/results.json` numbers, push to GitHub, and **delete the VM** so billing stops immediately:
@@ -373,10 +391,12 @@ Because `kit check` and `eval/run.py` require a real Docker daemon, use a tempor
    git rev-parse HEAD
    exit
    
+   
    ```
 
    ```
    gcloud compute instances delete ple-eval --zone=us-central1-a --quiet
+   
    
    ```
 
@@ -386,13 +406,13 @@ Most teams running dev evaluations outside GitHub Actions use a single **persist
 
 #### Platform Comparison
 
-| Platform | Typical Spec | Key Advantage | Main Trade-off |
-| --- | --- | --- | --- |
-| **GitHub Actions** (default `$0`) | `ubuntu-latest` ephemeral runners, 10 × 3-task slices | **$0** on public repos, zero VM ops, clean reproducible logs | 6-hour job cap; rebuilds task images per job |
-| **GCP Compute Engine** (Option C) | `e2-standard-4` / `n2-standard-4`, 150–200 GB SSD | Persistent cache; direct Vertex AI access with paid billing | Hourly VM cost; post-Nov-16-2026 `$300` credits exclude Gemini API |
-| **AWS EC2** | `c6i.xlarge` or `m6i.xlarge` (Ubuntu 22.04/24.04), 150–200 GB `gp3` EBS | Persistent cache; easy S3 backup for `artifacts/`; pairs with AWS Bedrock or external API keys | Hourly EC2 + EBS cost |
-| **Azure / Generic Ubuntu VPS** | `Standard_D4s_v5` or any 4-vCPU / 16 GB RAM Linux server, 150–200 GB SSD | Persistent cache; no 6-hour kill; run inside `tmux` | Monthly/hourly server cost |
-| **Local Linux Workstation** | Spare PC with Docker + 150–200 GB free disk | Fastest iteration, persistent cache, no cloud VM billing | Needs stable internet and power for multi-hour runs |
+| Platform | Typical Spec | Key Advantage | Main Trade-off | 
+| ----- | ----- | ----- | ----- | 
+| **GitHub Actions** (default `$0`) | `ubuntu-latest` ephemeral runners, 10 × 3-task slices | **\$0** on public repos, zero VM ops, clean reproducible logs | 6-hour job cap; rebuilds task images per job | 
+| **GCP Compute Engine** (Option C) | `e2-standard-4` / `n2-standard-4`, 150–200 GB SSD | Persistent cache; direct Vertex AI access with paid billing | Hourly VM cost; post-Nov-16-2026 `$300` credits exclude Gemini API | 
+| **AWS EC2** | `c6i.xlarge` or `m6i.xlarge` (Ubuntu 22.04/24.04), 150–200 GB `gp3` EBS | Persistent cache; easy S3 backup for `artifacts/`; pairs with AWS Bedrock or external API keys | Hourly EC2 + EBS cost | 
+| **Azure / Generic Ubuntu VPS** | `Standard_D4s_v5` or any 4-vCPU / 16 GB RAM Linux server, 150–200 GB SSD | Persistent cache; no 6-hour kill; run inside `tmux` | Monthly/hourly server cost | 
+| **Local Linux Workstation** | Spare PC with Docker + 150–200 GB free disk | Fastest iteration, persistent cache, no cloud VM billing | Needs stable internet and power for multi-hour runs | 
 
 > **Stage 2 reminder:** Your dev machine does **not** affect Stage 2 runtime or score. Stage 2 evaluates your committed repo on Google's own isolated containers (`2 CPUs, 4 GB RAM, read-only /opt/harness, 6-hour limit per task`, with Google paying inference).
 
@@ -400,7 +420,7 @@ Most teams running dev evaluations outside GitHub Actions use a single **persist
 
 Launch an Ubuntu 24.04 `m6i.xlarge` (or `c6i.xlarge`) instance with a **150–200 GB `gp3` EBS volume**, SSH in, and run:
 
-```bash
+```
 sudo apt-get update && sudo apt-get install -y docker.io git curl tmux
 sudo systemctl enable --now docker
 sudo usermod -aG docker "$USER"
@@ -414,11 +434,12 @@ git clone --depth 1 https://github.com/google-research/ple.git ~/ple
 cd ~/ple
 uv sync
 uv tool install harbor==0.20.0 --with websockets
+
 ```
 
 Start a detached `tmux` session so SSH disconnects never stop the run:
 
-```bash
+```
 tmux new -s ple-eval
 export HF_TOKEN="hf_your_token_here"
 export GEMINI_API_KEY="your_api_key_here"
@@ -431,12 +452,14 @@ export MODEL_PROXY_KEY="$GEMINI_API_KEY"
 cd ~/ple
 uv run python eval/run.py ~/GooglePLE --trials 1
 uv run python -m kit artifacts ~/GooglePLE
+
 ```
 
 Optional backup to S3 (if AWS CLI is configured):
 
-```bash
+```
 aws s3 sync ~/GooglePLE/artifacts s3://<your-bucket>/googleple-artifacts/
+
 ```
 
 Detach from `tmux` with `Ctrl-B` then `D`, and reattach anytime with `tmux attach -t ple-eval`. **Stop or terminate the EC2 instance** once `artifacts/` is pushed to GitHub so billing stops immediately.
@@ -445,13 +468,14 @@ Detach from `tmux` with `Ctrl-B` then `D`, and reattach anytime with `tmux attac
 
 Use the exact same install commands above on any persistent Ubuntu server (`4+ vCPUs`, `16 GB RAM`, `150–200 GB` free disk). To stay resilient against single-task hangs or rate-limit stalls, run tasks one at a time with a per-task timeout:
 
-```bash
+```
 cd ~/ple
 for TASK in $(uv run python -c "import yaml; d=yaml.safe_load(open('eval/dev_set.yaml')); print(' '.join(x if isinstance(x,str) else x['id'] for x in (d.get('tasks') if isinstance(d,dict) else d)))"); do
   echo "=== Running $TASK ==="
   timeout 90m uv run python eval/run.py ~/GooglePLE --tasks "$TASK" --trials 1 || echo "Skipped $TASK after timeout/error"
 done
 uv run python -m kit artifacts ~/GooglePLE
+
 ```
 
 ## Step 5: Install `uv`, Clone `../ple`, Validate & Run Dev Evaluation
@@ -470,6 +494,7 @@ cd ple
 uv sync
 
 
+
 ```
 
 ### 5.2 Grant Hugging Face Access & Export `HF_TOKEN`
@@ -483,6 +508,7 @@ uv sync
    ```
    export HF_TOKEN="hf_your_token_here"
    uv run python -c "import os; from huggingface_hub import HfApi; print(HfApi(token=os.environ['HF_TOKEN']).dataset_info('google/physical-engineerings-last-exam').id)"
+   
    
    
    ```
@@ -502,6 +528,7 @@ uv run python -m kit check ../GooglePLE
 uv run python eval/run.py ../GooglePLE
 uv run python -m kit artifacts ../GooglePLE
 uv run python eval/run.py --artifacts ../GooglePLE
+
 
 
 ```
@@ -532,7 +559,7 @@ uv run python eval/run.py --artifacts ../GooglePLE
 
 2. **Run a 2+ model comparison (Criterion 3):** Run `eval/run.py` once with local `llama-server` (`gemma-4`) and once with Google AI Studio (`gemini-3.5-flash-lite` or `gemma-4-26b-a4b-it`), copying each `artifacts/results.json` to a separate backup (outside `GooglePLE/`) before the next run overwrites `artifacts/`.
 
-3. **Run scaling/ablation checks (Criteria 1 & 4):** Compare `GEM_DEV_PARALLEL_CANDIDATES=1` vs `3` (or `PLE_MAX_COLLAB_ROUNDS=1, 3, 6`) to plot dev score vs. compute budget.
+3. **Run scaling/ablation checks (Criteria 1 & 4):** Compare `GEM_DEV_PARALLEL_CANDIDATES=1` vs `3` (or `PLE_MAX_COLLAB_ROUNDS=1, 3, 5`) to plot dev score vs. compute budget.
 
 4. **Update figures & writeup:** Generate measured figures directly from `artifacts/results.json` (`python figures/generate_figures.py --artifacts-dir artifacts`, optionally adding `--extra-results ../model2_results.json --baseline-results ../baseline_results.json`) and replace all bracketed placeholders in `WRITEUP.md`.
 
@@ -550,6 +577,7 @@ uv run python eval/run.py --artifacts ../GooglePLE
    uv run python -m kit check ../GooglePLE
    git -C ../GooglePLE push origin main
    git -C ../GooglePLE rev-parse HEAD
+   
    
    
    ```
@@ -580,6 +608,7 @@ uv run python eval/run.py --artifacts ../GooglePLE
 }
 
 
+
 ```
 
 ## Step 7: Monitor & Troubleshoot
@@ -590,6 +619,7 @@ uv run python eval/run.py --artifacts ../GooglePLE
 tail -f .agent_state/agent_telemetry.jsonl
 grep '"status": "error"' .agent_state/agent_telemetry.jsonl
 cat .agent_state/evolution_state.json
+
 
 
 ```
@@ -619,7 +649,7 @@ cat .agent_state/evolution_state.json
 | `[WARN] files: this clone is shallow` | Default `actions/checkout@v4` depth is `1`. | Add `with: fetch-depth: 0` under `actions/checkout@v4`. | 
 | `No space left on device` on `ubuntu-latest` during all-29-task run | All 29 Harbor task images fill >114 GB simultaneously. | Run the 7-batch `max-parallel: 1` matrix with `docker system prune -af --volumes` between batches (each batch starts with fresh disk). | 
 | `run.py: error: unrecognized arguments: ...` | `--tasks` takes a single comma-separated string, not space-separated args. | Pass `BATCH_CSV=$(IFS=,; echo "${BATCH[*]}")` and `--tasks "$BATCH_CSV"`. | 
-| `RateLimitError: 429 ... limit: 15, model: gemini-3.5-flash-lite` | Agent calls exceeded Free Tier **15 RPM**, **250K input TPM**, or **500 RPD** caps. | Keep the proxy's `7.5s` pacer (~8 RPM) and `Retry-After` backoff enabled. Daily RPD resets at `00:00 PT` (`11:00 AM GMT+3`); check `aistudio.google.com/rate-limit` for separate `Gemma 4` free-tier buckets. | 
+| `RateLimitError: 429 ... limit: 15, model: gemini-3.5-flash-lite` | Agent calls exceeded Free Tier **15 RPM**, **250K input TPM**, or **500 RPD** caps. | Keep the proxy's `7.5s` pacer (\~8 RPM) and `Retry-After` backoff enabled. Daily RPD resets at `00:00 PT` (`11:00 AM GMT+3`); check `aistudio.google.com/rate-limit` for separate `Gemma 4` free-tier buckets. | 
 | `Harbor is not installed` | `eval/run.py` requires Harbor CLI `0.20.0`. | Run `uv tool install harbor==0.20.0 --with websockets` before `eval/run.py`. | 
-| `Invalid pattern '../ple/runs/**/agent/*'` in `upload-artifact@v4` | Relative parent paths (`..`) are rejected by `actions/upload-artifact@v4`. | Print the tail of `serve.log` / `google-ple-harness.txt` directly in an `if: failure()` step. |
-| `attempt 1: 3 task(s), 1 at a time` then canceled at 6h with `No files were found with the provided path: artifacts/` | Passing multiple tasks into one `eval/run.py` call exports `artifacts/` only after every task in that call finishes. | Loop one task at a time (`timeout 90m uv run python eval/run.py "$REPO_DIR" --tasks "$TASK" --trials 1`), stage `artifacts/` after each task, and upload with `if: always()`. |
+| `Invalid pattern '../ple/runs/**/agent/*'` in `upload-artifact@v4` | Relative parent paths (`..`) are rejected by `actions/upload-artifact@v4`. | Print the tail of `serve.log` / `google-ple-harness.txt` directly in an `if: failure()` step. | 
+| `attempt 1: 3 task(s), 1 at a time` then canceled at 6h with `No files were found with the provided path: artifacts/` | Passing multiple tasks into one `eval/run.py` call exports `artifacts/` only after every task in that call finishes. | Loop one task at a time (`timeout 90m uv run python eval/run.py "$REPO_DIR" --tasks "$TASK" --trials 1`), stage `artifacts/` after each task, and upload with `if: always()`. | 
