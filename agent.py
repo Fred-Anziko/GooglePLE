@@ -709,6 +709,9 @@ solverAgent = Agent(
         "4. Record verified findings in `notes.md`; only call `developerAgent` via `AgentTool` "
         "if you need a custom parser/solver built. Examples: `read_workspace_file(file_path=\"spec.txt\")`, "
         "`write_workspace_file(file_path=\"output/report.md\", content=\"...\")`."
+        "5. Prefer `ifcopenshell.api.run(\"root.create_entity\", ...)` / `unit.assign_unit` instead of guessing raw entity attributes (avoids `_IfcProject`, `IfcPerson.Id`, and `IfcProject.UnitAssignment` errors).\n"
+        "6. Run `check_ifc_model` and `verify_engineering_deliverable` before finishing.\n"
+        "7. Record verified findings in `notes.md`; only call `developerAgent` via `AgentTool` "
     ),
     parallel_worker=True,
 )
