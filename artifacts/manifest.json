@@ -1,0 +1,54 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2027-01-02T15:39:08Z",
+  "harness": {
+    "name": "google-ple-harness",
+    "model_api": "google-cloud/gemini-3.8-flash",
+    "tree": "403792f7e44c9765b75286942e4c7a4e1e159610a23ad73fee72ab6eddae9bb3",
+    "files": {
+      ".github/workflows/ple-eval.yml": "100644 8d44fff5be7047cb70caded78041ea11ffe4f350",
+      ".gitignore": "100644 e89e34f04e97385c22d532af880385f17219bafb",
+      "LICENSE": "100644 766eead37926d0c88ad8f4b402c749b05b998f00",
+      "README.md": "100644 7d3cd8a72aff42770086ef8bd8cba89cf17deef4",
+      "WRITEUP.md": "100644 6e426b9badf115b8c1844eca48252525240f2a67",
+      "agent.py": "100644 0d35b3c8e49f654aa1a0fc8ef0ce0009201cffff",
+      "agent_evolution.py": "100644 39eb03629336bb8778a56c5a7b3dce2dd9a9bfff",
+      "custom_tools/.gitkeep": "100644 e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "developer_tools.py": "100644 9940cdba6ac92166b5e958c4b5a9152425780cfc",
+      "figures/README.md": "100644 7f3314b5933a613b455156d542643025169ad855",
+      "figures/architecture_diagram.png": "100644 792bcb3fe610928ce516c450cf5c7311f5038cb9",
+      "figures/failure_breakdown.png": "100644 b1a122599d97135b3a180696645e59d0896db2f8",
+      "figures/generate_figures.py": "100644 6b94c501c152197e78d4c92610f09a2a997a34f2",
+      "figures/score_vs_cost.png": "100644 3bf7410f046a66135047c89f489622d078c2e7c1",
+      "harness.py": "100644 d903e4b8df06a2ec1697007c27fcd6edd7ea7dae",
+      "notes_tools.py": "100644 832739e99d921962f188cc79340514a105d4a6e4",
+      "requirements.txt": "100644 2034e76bdba4a6932d7beb758e3c2ff26f962ad8",
+      "scripts/gcp_eval_and_visualize.sh": "100755 3ab6af3d7271e1502dc05aba5ce70180a74adc1f",
+      "serve.py": "100644 41e8a1995388df3dbce375c6fd66a7849165298a",
+      "solver_tools.py": "100644 f9fa52d7752d3ba0e92a9acd5855bf2bcc103cb4",
+      "submission.yaml": "100644 63a5dbbce593e0a1353cf49431442d439e6e96ac",
+      "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40",
+      "taskbridge_adapter.py": "100644 59c96164a181033ff30fcebb1c97cf71fbb9995b",
+      "tool_validation.py": "100644 cf43901ed468971b50a29b07c468d7fccee25586"
+    },
+    "commit": "d1c5ec3c22fc39f101edd317e911efad4623e307",
+    "dirty": false
+  },
+  "tasks": {
+    "data-hall-mep-routing": {
+      "run": "google-ple-harness-20270102-152114",
+      "trial": "data-hall-mep-routing__gQvWmQb",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "403792f7e44c9765b75286942e4c7a4e1e159610a23ad73fee72ab6eddae9bb3",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py": "9c4634547065004ceff5af1a3240959a1b59f324"
+      },
+      "final_message": "c0a58a3fc22bfae4c9dc51173295d954efef0418",
+      "deleted": [],
+      "skipped": []
+    }
+  }
+}
